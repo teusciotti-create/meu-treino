@@ -1,19 +1,22 @@
-// Aumente a versão ao publicar alterações nos arquivos essenciais.
-const CACHE = 'meu-treino-v1.2.0';
-const FILES = ["./index.html","./style.css","./app.js","./config.js","./engine.js","./timing.js","./metrics.js","./charts.js","./storage.js","./manifest.webmanifest","./assets/icon.svg","./assets/icon-192.png","./assets/icon-512.png","./assets/icon-maskable.png"];
-const OPTIONAL = ["./IMAGENS.md","./assets/image-credits.json","./assets/exercises/push-up/frame-1.svg","./assets/exercises/push-up/frame-2.svg","./assets/exercises/push-up/frame-3.svg","./assets/exercises/pike-push-up/frame-1.svg","./assets/exercises/pike-push-up/frame-2.svg","./assets/exercises/pike-push-up/frame-3.svg","./assets/exercises/decline-push-up/frame-1.svg","./assets/exercises/decline-push-up/frame-2.svg","./assets/exercises/decline-push-up/frame-3.svg","./assets/exercises/bodyweight-squat/frame-1.svg","./assets/exercises/bodyweight-squat/frame-2.svg","./assets/exercises/bodyweight-squat/frame-3.svg","./assets/exercises/plank-shoulder-tap/frame-1.svg","./assets/exercises/plank-shoulder-tap/frame-2.svg","./assets/exercises/plank-shoulder-tap/frame-3.svg","./assets/exercises/bicycle-crunch/frame-1.svg","./assets/exercises/bicycle-crunch/frame-2.svg","./assets/exercises/bicycle-crunch/frame-3.svg","./assets/exercises/dead-bug/frame-1.svg","./assets/exercises/dead-bug/frame-2.svg","./assets/exercises/dead-bug/frame-3.svg"];
-self.addEventListener('install', event => event.waitUntil(caches.open(CACHE).then(async cache => {
-  await cache.addAll(FILES);
-  await Promise.allSettled(OPTIONAL.map(file=>cache.add(file)));
-})));
-self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('meu-treino-') && key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim())));
-self.addEventListener('message', event => { if (event.data === 'SKIP_WAITING') self.skipWaiting(); });
-self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET' || new URL(event.request.url).origin !== self.location.origin) return;
-  event.respondWith(caches.open(CACHE).then(async cache => {
-    const hit = await cache.match(event.request, {ignoreSearch:true});
-    if (hit) return hit;
-    try { return await fetch(event.request); }
-    catch { if (event.request.mode === 'navigate') return cache.match('./index.html'); return Response.error(); }
-  }));
+const CACHE='meu-treino-v2.3.0';
+// Release final: fluxo de carga, estados da sessão, evolução e abertura, 2026-12-02.
+const FILES=['./index.html','./style.css','./app.js','./program.js','./session.js','./db.js','./legacy.js','./timing.js','./screens.js','./tracking.js','./editors.js','./analytics.js','./ui.js','./manifest.webmanifest','./assets/mt-mark.svg','./assets/mt-logo.svg','./assets/mt-track.svg','./assets/mt-192.png','./assets/mt-512.png','./assets/mt-maskable.png'];
+self.addEventListener('install',event=>{
+ const requests=FILES.map(file=>new Request(new URL(file,self.registration.scope),{cache:'reload'}));
+ event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(requests)));
+});
+self.addEventListener('activate',event=>event.waitUntil((async()=>{
+ const names=await caches.keys();
+ await Promise.all(names.filter(n=>n.startsWith('meu-treino-v')&&n!==CACHE).map(n=>caches.delete(n)));
+ await self.clients.claim();
+})()));
+self.addEventListener('message',event=>{if(event.data==='SKIP_WAITING')event.waitUntil(self.skipWaiting());});
+self.addEventListener('fetch',event=>{
+ const request=event.request,url=new URL(request.url);
+ if(request.method!=='GET'||url.origin!==location.origin||!url.href.startsWith(self.registration.scope))return;
+ event.respondWith((async()=>{
+  const cache=await caches.open(CACHE);
+  if(request.mode==='navigate')return await cache.match('./index.html')||fetch(request);
+  return await cache.match(request)||fetch(request);
+ })());
 });

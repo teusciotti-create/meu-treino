@@ -1,286 +1,674 @@
-import { WORKOUTS, WEEK, DEFAULTS } from './config.js';
-import { createSession, current, plan, start, finishExecution, updateResult, tick, finishRest, pause, resume, endWorkout, restStats, restRemaining, cardioAction, cardioElapsed, deadlineRemaining } from './engine.js';
-import { initializeTiming, timingSummary } from './timing.js';
-import { localDay, weeklyConsistency, exerciseProgress } from './metrics.js';
-import { weekChart, exerciseChart } from './charts.js';
-import { openDB, allSessions, saveSession, getSettings, saveSettings, deleteSessions, validateBackup, importBackup } from './storage.js';
-const app = document.querySelector('#app');
-let settings, sessions = [], session, view = 'home', selected = WEEK[new Date().getDay()].workout, busy = false, wake, deferredInstall, registration;
-let selecting=false, selectedIds=new Set(), points=[], weeks=[], filters={exercise:'',range:'month',side:'right',metric:'reps',week:localDay(Date.now())};
-const brokenImages=new Set();
-const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
-const fmt = n => { n = Math.max(0, Math.ceil(n || 0)); return `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`; };
-const signedRest = s => { const n=restRemaining(s); return n<=-1 ? `-${fmt(Math.floor(-n))}` : s.state==='REST_FINISHED' ? '00:00' : fmt(n); };
-const date = n => new Date(n).toLocaleString('pt-BR', { dateStyle:'short', timeStyle:'short', hour12:false });
-const button = (text, action, cls = 'primary', data = '') => `<button class="${cls}" data-action="${action}" ${data}>${text}</button>`;
-let writes = Promise.resolve();
-function persist() { session.updatedAt=Date.now(); const snapshot = structuredClone(session); writes = writes.catch(() => {}).then(() => saveSession(snapshot)); return writes; }
-function notice(text) { document.querySelector('#notice').textContent = text; setTimeout(() => document.querySelector('#notice').textContent = '', 5500); }
-function morning() {
-  const left = deadlineRemaining(settings), now = new Date();
-  return `<div class="morning ${left <= 300 ? 'urgent' : left <= 900 ? 'short' : ''}"><span data-clock>${now.toLocaleTimeString('pt-BR', { hour:'2-digit', minute:'2-digit', hour12:false })}</span><span data-limit>${left > 0 ? `${Math.floor(left / 60)} min até ${settings.deadline}` : `Horário-limite ${settings.deadline} atingido`}</span></div>`;
+import {VERSION,dayKey,plusDays,dayDiff,library,targetPlans,plannedActivities,makeExercise,activityNames,statusNames,measurements,conventions,phases} from './program.js';
+import {openDB,loadData,put,remove,writeSession,savePlan,validPlan,validDay,validateBackup,restore} from './db.js';
+import {workoutSteps,mobilitySteps,runSteps,createSession,currentStep,startStep,completeStep,updateTime,pauseSession,resumeSession,endSession,undoSet,restInfo,summary,editResult,isOpen,legacy,sessionDay,effective,workoutClock,missingPreviousLoad} from './session.js';
+import {resumeLegacy} from './legacy.js';
+import {pages,home,plansScreen,execute,resultInputs,signed,restLabel} from './screens.js';
+import {profileScreen,historyScreen,detailSession,progressScreen,reviewsScreen,photosScreen,runningScreen,recordForm,activityTypes,bikeTrips,bikeLegs,regions,urgentText,submit} from './tracking.js';
+import {planForm,exerciseRow,prepareForm,libraryForm,sessionEditForm} from './editors.js';
+import {esc,btn,icon,num,field,select,area,opt,clock,empty} from './ui.js';
+import {dateText,number,minutes,makeReport,reviewDates} from './analytics.js';
+
+const app=document.getElementById('app'),notice=document.getElementById('notice');
+const dialog=document.getElementById('dialog'),modalBody=document.getElementById('dialog-body');
+const state={page:'home',day:dayKey(),history:{},progress:{}};
+let data,session,registration,installPrompt,wake,wakePending,audio,timer,trash,busy=false,queuedEdit=Promise.resolve(),touchUpdate=false;
+let temporaryPlan,backupCandidate,loadDebounce,pendingSaveError;
+let loadGate;
+function askPreviousLoad(){
+ const missing=missingPreviousLoad(session);
+ if(!missing)return false;
+ loadGate={id:session.id,index:missing.index,uid:missing.result.uid,confirmed:false};
+ modal('Falta registrar a carga','<p>'+esc(missing.result.name)+' · série '+missing.result.set+'</p><form data-form="load-before-start">'
+  +num('Carga (kg)','load',null,2000,.01)+'<p class="muted">'+esc(conventions[missing.result.convention]||'Carga utilizada')+'. Use 0 se não adicionou peso.</p>'
+  +submit('Salvar e iniciar próxima série')+'</form><div class="gate-actions">'+btn('Voltar ao registro','load-return','secondary')+btn('Continuar sem carga','load-skip','quiet')+'</div>');
+ return true;
 }
-function applyTheme() {
-  const rest=view==='workout' && session?.state==='RESTING',red=view==='workout' && session?.state==='REST_FINISHED';
-  const dark=settings?.theme==='dark' || (settings?.theme!=='light' && rest);
-  document.body.dataset.tone=red ? 'red' : dark ? 'dark' : 'light';
-  document.body.className=red?'red':dark?'dark':'';
-  document.body.classList.toggle('executing',view==='workout' && ['READY','ACTIVE_REPS','ACTIVE_TIMED'].includes(session?.state));
+function checkLoadGate(){
+ if(!loadGate||session?.id!==loadGate.id||session.results[loadGate.index]?.uid!==loadGate.uid||!['rest','transition'].includes(session.state))throw Error('A série mudou. Feche esta janela e confira o registro.');
 }
-function shell(content, nav = false) {
-  applyTheme();
-  app.innerHTML = `<header><a href="#" data-action="home" class="brand"><span class="brand-mark">m.</span> meu treino</a><span class="local-badge">NO SEU RITMO</span></header>${morning()}<main>${content}</main>${nav ? `<nav aria-label="Navegação">${button('Hoje', 'home', view === 'home' ? 'nav active' : 'nav')}${button('Histórico', 'history', view === 'history' ? 'nav active' : 'nav')}${button('Evolução', 'evolution', view === 'evolution' ? 'nav active' : 'nav')}${button('Ajustes', 'settings', view === 'settings' ? 'nav active' : 'nav')}</nav>` : ''}<footer>Seu treino. Seus dados. No seu dispositivo.</footer>`;
+async function beginStep(){navigator.vibrate?.(0);await mutate(startStep,{scroll:true});}
+async function intro(){
+ if(sessionStorage.getItem('mt-intro'))return;
+ sessionStorage.setItem('mt-intro','1');
+ const hour=new Date().getHours(),greeting=hour<12?'Bom dia':hour<18?'Boa tarde':'Boa noite';
+ const welcome=document.createElement('section');welcome.className='app-intro';welcome.setAttribute('aria-label','Boas-vindas');
+ welcome.innerHTML='<div class="intro-brand"><img src="./assets/mt-mark.svg" alt="Meu Treino" width="88" height="88"></div><div class="intro-greeting"><h1>'+greeting+', '+esc(localName().trim().split(/\s+/)[0])+'</h1><p>Bem-vindo a mais um treino.</p></div><button class="quiet intro-skip">Ir para o app</button>';
+ app.inert=true;document.body.append(welcome);welcome.querySelector('button').focus();
+ await new Promise(resolve=>{let timer;const finish=()=>{clearTimeout(timer);welcome.remove();app.inert=false;resolve();};welcome.querySelector('button').onclick=finish;timer=setTimeout(finish,matchMedia('(prefers-reduced-motion: reduce)').matches?400:2800);});
 }
-const today = () => WEEK[new Date().getDay()];
-function resumable() { return sessions.filter(s => !s.finalized && (s.state !== 'COMPLETED' || ['ACTIVE','PAUSED'].includes(s.cardio.state) || s.results.length)).sort((a,b) => b.startedAt - a.startedAt)[0]; }
-function home() {
-  view = 'home'; const t = today(), w = WORKOUTS[selected], recover = resumable();
-  shell(`<div class="eyebrow">${esc(new Date().toLocaleDateString('pt-BR', { weekday:'long', day:'numeric', month:'long' }))}</div><h1>Uma série.<br>De cada vez.</h1><p class="muted">Sua rotina da manhã, pronta para começar.</p>
-  ${recover ? `<div class="resume-card"><div><strong>Continue de onde parou</strong><p>${esc(recover.name)} · ${recover.results.length}/${recover.steps.length} séries</p></div>${button('RETOMAR TREINO', 'recover', 'primary', `data-id="${esc(recover.id)}"`)}</div>` : ''}
-  <section class="hero-card"><div class="eyebrow">${selected === t.workout ? 'PROGRAMADO PARA HOJE' : 'ESCOLHA PARA ESTA SESSÃO'}</div><h2>${esc(w?.name || 'Dia de corrida')}</h2><div class="stats"><div><strong>${w?.exercises.length || '—'}</strong><span>exercícios</span></div><div><strong>${w ? plan(w).length : '—'}</strong><span>${w?.mode === 'circuit' ? 'etapas · 3 voltas' : 'séries'}</span></div><div><strong>${settings.start}</strong><span>início habitual</span></div></div><div class="cardio-line"><span>↗</span><div><strong>${esc(t.cardio)} · ${t.minutes} min</strong><p>${w ? 'Depois do treino, quando você decidir.' : 'Cronômetro com início e término manuais.'}</p></div></div>${button(w ? 'COMEÇAR TREINO →' : 'PREPARAR CARDIO →', 'new')}</section>
-  <label class="select-label">Escolher outro treino<select id="workout-choice"><option value="" ${!selected ? 'selected' : ''}>Somente cardio</option>${Object.entries(WORKOUTS).map(([k,v]) => `<option value="${k}" ${k === selected ? 'selected' : ''}>${v.name}</option>`).join('')}</select></label>
-  ${w ? `<section><div class="section-label">SEU TREINO <span>${w.mode === 'circuit' ? 'CIRCUITO · 3 VOLTAS' : 'SÉRIES POR EXERCÍCIO'}</span></div><div class="exercise-list">${w.exercises.map((e,i) => `<div><span class="number">${String(i+1).padStart(2,'0')}</span><div><strong>${esc(e.name)}</strong><p>${e.sets} × ${esc(e.target)}${e.unilateral ? ' · dois lados' : ''}</p></div></div>`).join('')}</div></section>` : ''}
-  <details class="week"><summary>Sua semana de treino</summary>${WEEK.map((d,i) => `<div class="week-row ${i === new Date().getDay() ? 'today' : ''}"><strong>${d.day.split('-')[0]}</strong><span>${WORKOUTS[d.workout]?.name || 'Sem musculação'}<small>${d.cardio} · ${d.minutes} min</small></span></div>`).join('')}</details>${deferredInstall ? button('Instalar aplicativo', 'install', 'secondary') : ''}<p class="offline" id="offline-status">${navigator.onLine ? 'Disponível sem serviços pagos.' : 'Você está offline.'}</p>`, true);
+const restView={key:null,open:false,idle:false,touched:Date.now()};
+function syncRestView(){
+ const shell=app.querySelector('.resting');
+ if(!shell){document.body.classList.remove('rest-mode','rest-overdue');restView.key=null;return;}
+ document.body.classList.add('rest-mode');
+ if(restView.key!==shell.dataset.restKey)Object.assign(restView,{key:shell.dataset.restKey,open:false,idle:false,touched:Date.now()});
+ shell.classList.toggle('rest-idle',restView.idle);
+ shell.classList.toggle('record-open',restView.open);
+ shell.querySelector('#rest-record').hidden=!restView.open;
+ for(const el of shell.querySelectorAll('.workout-top,.workout-progress,.rest-controls,.workout-dock'))el.inert=restView.idle;
+ shell.querySelector('[data-act="rest-reveal"]').setAttribute('aria-expanded',String(restView.open));
 }
-function media(e) {
-  if (e.image && !brokenImages.has(e.image)) return `<div class="demo"><img id="exercise-image" src="./assets/exercises/${e.image}/frame-1.svg" alt="Demonstração de ${esc(e.name)}"><span>DEMONSTRAÇÃO DO MOVIMENTO</span></div><p class="image-note">${esc(e.imageNote || 'Ilustração de referência. Faça o movimento com controle.')}</p>`;
-  return `<div class="demo pending"><span class="pending-symbol">↔</span><strong>${esc(e.name)}</strong><span>IMAGEM VERIFICADA PENDENTE</span></div>`;
+function showRestRecord(open){
+ Object.assign(restView,{open,idle:false,touched:Date.now()});syncRestView();
+ if(open)app.querySelector('#rest-record')?.scrollIntoView({block:'start'});
+ else window.scrollTo(0,0);
 }
-function repFields(e, draft = {}) {
-  const field = (key, label) => `<label>${label}<input name="${key}" type="number" inputmode="numeric" min="0" max="999" step="1" value="${esc(draft[key])}" placeholder="—"></label>`;
-  return e.unilateral ? `<div class="side-title"><span>Complete os dois lados</span></div><div class="rep-grid ${draft.leftFirst ? 'left-first' : ''}">${field('right', 'Direito')}${field('left', 'Esquerdo')}</div>` : field('reps', 'Repetições realizadas');
+function restActivity(){
+ if(!app.querySelector('.resting'))return;
+ restView.touched=Date.now();
 }
-function loadField(draft = {}) { return `<label class="load">Carga (kg) · opcional<input name="load" type="number" min="0" max="1000" step="0.1" inputmode="decimal" value="${esc(draft.load)}" placeholder="Sem carga informada"></label>`; }
-function recordEditor(s,index) {
-  const r=s.results[index];if(!r)return '';
-  const e=s.steps[index].exercise;
-  const previous=s.results.slice(0,index).reverse().find(x=>x.exerciseId===r.exerciseId && x.load!=null);
-  return `<section class="record-panel"><h2>Registrar série concluída</h2><p>${esc(r.name)} · ${r.round ? 'volta '+r.round : 'série '+r.set}</p><form class="record-form" data-result-index="${index}">${e.seconds ? '<p>Duração registrada: '+fmt(r.durationSeconds)+'</p>' : repFields(e,r)}${loadField(r)}${previous ? button('Usar carga anterior: '+previous.load+' kg','use-load','text-button', 'type="button" data-index="'+index+'" data-load="'+previous.load+'"') : ''}${e.sideNote ? '<label>Observação<input name="side" maxlength="80" value="'+esc(r.side)+'"></label>' : ''}<small data-record-status>Salvamento automático · pode preencher depois no histórico.</small></form></section>`;
+function restIdle(){
+ const shell=app.querySelector('.resting');
+ if(!shell||restView.idle||session?.state!=='rest'||Date.now()-restView.touched<10000)return;
+ if(dialog.open||shell.querySelector('.workout-menu[open]')||shell.querySelector('input:focus,textarea:focus,select:focus')||loadDebounce||pendingSaveError)return;
+ Object.assign(restView,{idle:true,open:false});syncRestView();window.scrollTo(0,0);
 }
-function readRecord(form) {
-  const index=Number(form.dataset.resultIndex),values={};
-  for(const input of form.querySelectorAll('input[name]')) {
-    if(!input.validity.valid) {form.querySelector('[data-record-status]').textContent='Confira o valor informado.';return false;}
-    values[input.name]=input.name==='side' ? input.value : input.value===''?null:Number(input.value);
-  }
-  updateResult(session,index,values);return true;
+const getNum=(f,k)=>f.get(k)==null||f.get(k)===''?null:Number(f.get(k));
+const str=(f,k)=>String(f.get(k)??'').trim();
+const libraryNow=()=>({...library,...data.custom});
+const findSession=id=>data.sessions.find(s=>s.id===id);
+const findRecord=id=>data.records.find(r=>r.id===id);
+const currentOpen=()=>data.sessions.filter(isOpen).sort((a,b)=>b.startedAt-a.startedAt)[0];
+const localName=()=>data.profile.name||'Mateus';
+function say(message){
+ const target=dialog.open?dialog.querySelector('.dialog-notice'):notice;
+ target.textContent=message;clearTimeout(timer);timer=setTimeout(()=>{target.textContent='';},4500);
 }
-function restControls() {
-  const s=session,e=current(s).exercise;
-  return s.state==='RESTING' ? `<div class="adjust">${button('+15s','add15','secondary')}${button('+30s','add30','secondary')}</div>${button('PULAR DESCANSO','skip-rest','secondary')}` : button(s.steps[s.index-1]?.exercise.id===e.id?'INICIAR PRÓXIMA SÉRIE':'INICIAR PRÓXIMO EXERCÍCIO','start');
+function modal(title,body){
+ document.getElementById('dialog-title').textContent=title;modalBody.innerHTML='<output class="dialog-notice" role="status"></output>'+body;
+ if(!dialog.open)dialog.showModal();dialog.scrollTop=0;
 }
-function updateRestScreen() {
-  applyTheme();
-  const resting=session.state==='RESTING';
-  document.querySelector('.rest-screen > .eyebrow').textContent=resting?'RECUPERE O FÔLEGO':'DESCANSO CONCLUÍDO';
-  document.querySelector('.rest-screen > h1').textContent=resting?'Descansando.':'Hora de treinar!';
-  document.querySelector('[data-rest-controls]').innerHTML=restControls();
-  document.querySelector('[data-timer]').textContent=signedRest(session);
-  document.querySelector('#rest-progress').value=Math.max(0,restRemaining(session));
-  document.querySelector('[data-rest-excess]').textContent=resting ? `Programado: ${fmt(session.restPlannedSeconds)}` : `Excedente: ${fmt(Math.floor(restStats(session).excessSeconds))} · descanso real: ${fmt(Math.floor(restStats(session).actualSeconds))}`;
+function closeModal(){if(dialog.open)dialog.close();}
+function download(name,body,type){
+ const a=document.createElement('a'),url=URL.createObjectURL(body instanceof Blob?body:new Blob([body],{type}));
+ a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
 }
-function workout() {
-  view = 'workout'; if (session.state === 'COMPLETED') return summary();
-  const s = session, step = current(s), e = step.exercise, done = s.results.length, total = s.steps.length;
-  const top = `<div class="workout-top"><span class="eyebrow">${esc(s.name)}</span><div>${button('Ajustes', 'settings', 'text-button')}${button('Pausar', 'pause', 'text-button')}</div></div><div class="progress"><div style="width:${done / total * 100}%"></div></div>`;
-  if (s.state === 'PAUSED') {
-    shell(`<div class="eyebrow">${esc(s.name)}</div><h1>Um respiro.</h1><p>Sua sessão está pausada. As séries registradas estão salvas.</p><section class="hero-card"><h2>${esc(e.name)}</h2><p>${done} de ${total} etapas concluídas</p>${button('RETOMAR SESSÃO', 'resume')}${button('VOLTAR AO INÍCIO', 'home', 'secondary')}${button('ENCERRAR ANTECIPADAMENTE', 'abandon', 'text-button danger')}</section>`); return;
-  }
-  if (['RESTING','REST_FINISHED'].includes(s.state)) {
-    const resting = s.state === 'RESTING';
-    shell(`${top}<section class="rest-screen"><div class="eyebrow">${resting ? 'RECUPERE O FÔLEGO' : 'DESCANSO CONCLUÍDO'}</div><h1>${resting ? 'Descansando.' : 'Hora de treinar!'}</h1>
-      <div class="timer" data-timer>${signedRest(s)}</div>
-      <progress id="rest-progress" max="${s.restPlannedSeconds || 1}" value="${Math.max(0,restRemaining(s))}" aria-label="Tempo de descanso restante"></progress>
-      <p class="rest-excess" data-rest-excess>${resting ? `Programado: ${fmt(s.restPlannedSeconds)}` : `Excedente: ${fmt(Math.floor(restStats(s).excessSeconds))} · descanso real: ${fmt(Math.floor(restStats(s).actualSeconds))}`}</p>
-      <div class="next"><span>A SEGUIR · ${s.mode === 'circuit' ? `VOLTA ${step.round} DE 3` : `SÉRIE ${step.set} DE ${e.sets}`}</span><h2>${esc(e.name)}</h2><p>${esc(e.target)}</p></div>
-      <div data-rest-controls>${restControls()}</div>${recordEditor(s,s.index-1)}</section>`); return;
-  }
-  const timed = e.seconds, ready = s.state === 'READY';
-  shell(`${top}<div class="eyebrow step-label">${s.mode === 'circuit' ? `VOLTA ${step.round} DE 3 · EXERCÍCIO ${(s.index % 4)+1} DE 4` : `SÉRIE ${step.set} DE ${e.sets}`}</div><h1 class="exercise-title">${esc(e.name)}</h1>${media(e)}<div class="target"><span>META</span><strong>${esc(e.target)}</strong><small>${e.unilateral ? 'Ambos os lados = uma série' : `${done + 1} de ${total} etapas`}</small></div><p class="cue">${esc(e.cue)}</p><div id="execution-controls">${ready ? button(timed ? 'INICIAR SÉRIE · '+e.seconds+'s' : 'INICIAR SÉRIE','start') : `${timed ? '<div class="timer compact" data-timer>'+fmt((s.timerEnd-Date.now())/1000)+'</div><progress id="timed-progress" max="'+e.seconds+'" value="'+Math.max(0,(s.timerEnd-Date.now())/1000)+'" aria-label="Tempo do exercício restante"></progress>' : ''}${e.unilateral ? '<p>Conclua ambos os lados antes de terminar a série.</p><div class="rep-grid">'+['right','left'].map(side=>button((s.completedSides?.[side]?'✓ ':'')+(side==='right'?'Lado direito concluído':'Lado esquerdo concluído'),'finish-side','secondary','data-side="'+side+'" '+(s.completedSides?.[side]?'disabled':' aria-pressed="false"'))).join('')+'</div>' : ''}${button('CONCLUÍ A SÉRIE ✓','finish-set','primary',e.unilateral && !(s.completedSides?.right && s.completedSides?.left)?'disabled':'')}`}</div><p class="saved-label">${done} de ${total} séries registradas · salvamento automático</p>`);
+async function refresh(){data=await loadData();}
+async function commit(next,exclusive=false){
+ const conflict=await writeSession(next,exclusive);
+ if(conflict){
+  await refresh();render();
+  throw Error('Já existe uma sessão em andamento. Retome-a antes de iniciar outra.');
+ }
+ const ix=data.sessions.findIndex(s=>s.id===next.id);
+ if(ix<0)data.sessions.push(next);else data.sessions[ix]=next;
+ if(session?.id===next.id)session=next;
+ return next;
 }
-function summary() {
-  view = 'summary'; const s = session, left = deadlineRemaining(settings), c = s.cardio, elapsed = cardioElapsed(c), actual = s.endedAt || Date.now();
-  shell(`<div class="eyebrow">${s.steps.length ? 'SESSÃO REGISTRADA' : 'SEU CARDIO DE HOJE'}</div><h1>${s.steps.length ? (s.results.length === s.steps.length ? 'Treino feito.' : 'Até a próxima.') : 'Vamos em frente.'}</h1><p class="muted">${esc(s.name)} · ${date(s.startedAt)}</p>${s.steps.length ? `<div class="stats summary-stats"><div><strong>${fmt((actual-s.startedAt)/1000)}</strong><span>duração do treino</span></div><div><strong>${s.results.length}/${s.steps.length}</strong><span>séries realizadas</span></div></div>${timeDetails(s)}${s.results.length ? recordEditor(s,s.results.length-1) : ''}${resultList(s,true)}${s.index < s.steps.length ? `<details><summary>Etapas não realizadas (${s.steps.length-s.index})</summary>${s.steps.slice(s.index).map(t => `<p>${esc(t.exercise.name)} · série ${t.set}</p>`).join('')}</details>` : ''}` : ''}
-  <section class="hero-card"><div class="eyebrow">CARDIO PLANEJADO</div><h2>${esc(c.name)} · ${c.plannedSeconds/60} min</h2><p>${Math.floor(left/60)} minutos disponíveis até ${settings.deadline}.</p>${left < c.plannedSeconds && c.state === 'READY' ? '<p class="conflict">O cardio planejado ultrapassa o tempo disponível. Você pode fazer menos tempo ou finalizar sem cardio.</p>' : ''}<p>Planejado: ${fmt(c.plannedSeconds)} · realizado: <strong data-cardio>${fmt(elapsed)}</strong></p>${c.state === 'ACTIVE' ? `<div class="timer compact" data-cardio>${fmt(elapsed)}</div>${button('PAUSAR CARDIO', 'cardio-pause')}${button('CONCLUIR CARDIO', 'cardio-finish', 'secondary')}` : c.state === 'PAUSED' ? `${button('RETOMAR CARDIO', 'cardio-start')}${button('CONCLUIR CARDIO', 'cardio-finish', 'secondary')}` : c.state === 'READY' ? `<label>Meta desta sessão (minutos)<input id="cardio-target" type="number" inputmode="numeric" min="1" max="240" value="${c.plannedSeconds/60}"></label>${button('INICIAR CARDIO', 'cardio-start')}` : '<p class="success">Cardio concluído e salvo.</p>'}<p class="muted small">O cronômetro não encerra o cardio automaticamente.</p></section>${button('SALVAR E FINALIZAR', 'finalize', 'secondary')}`);
+function go(page) {
+ if(state.page==='progress'&&page!=='progress')state.progress.demo=false;
+ state.page=page;closeModal();render();window.scrollTo(0,0);
 }
-function resultList(s, edit = false) {
-  return `<div class="result-list">${s.results.map((r,i) => `<div><strong>${esc(r.name)}</strong><span>${r.round ? `Volta ${r.round}` : `Série ${r.set}`} · ${r.durationSeconds != null ? `${Math.round(r.durationSeconds)}s` : s.steps[i]?.exercise.unilateral ? `D ${r.right ?? '—'} / E ${r.left ?? '—'}` : r.reps==null ? 'Repetições não informadas' : `${r.reps} reps`}${r.load != null ? ` · ${r.load} kg` : ' · carga desconhecida'}${r.side ? ` · ${esc(r.side)}` : ''}</span>${r.activeSeconds != null ? `<small>Execução${r.activeTimingPartial ? ' parcial medida' : ''}: ${fmt(Math.floor(r.activeSeconds))}</small>` : ''}${edit ? button('Editar registro', 'edit-result', 'text-button', `data-id="${esc(s.id)}" data-index="${i}"`) : ''}</div>`).join('')}</div>`;
+function render(){
+ if(!data)return;
+ document.documentElement.dataset.theme=data.prefs.theme==='light'?'light':'dark';
+ if(data.prefs.theme==='default' && state.page!=='execute')document.documentElement.dataset.theme='light';
+ document.querySelector('meta[name="theme-color"]')?.setAttribute('content',document.documentElement.dataset.theme==='light'?'#f0f2f3':'#0d0f10');
+ const open=currentOpen(), view=state.page;
+ document.body.classList.toggle('executing',view==='execute');
+ document.body.classList.toggle('session-paused',view==='execute'&&session?.state==='paused');
+ const content=({
+  home:()=>home(data,state),plans:()=>plansScreen(data,state,libraryNow()),execute:()=>session?execute(session,data):empty('Nenhuma sessão selecionada.'),
+  history:()=>historyScreen(data,state),progress:()=>progressScreen(data,state,libraryNow()),profile:()=>profileScreen(data,installPrompt),
+  reviews:()=>reviewsScreen(data),photos:()=>photosScreen(data,state),running:()=>runningScreen(data),
+  detail:()=>findSession(state.detail)?detailSession(findSession(state.detail)):empty('Registro indisponível.')
+ })[view]();
+ const navPage=({reviews:'profile',photos:'profile',detail:'history',running:'plans'})[view]||view;
+ const update=registration?.waiting&&!open&&view!=='execute'?btn('Atualização disponível','update','quiet'):'';
+ const undo=trash&&view!=='execute'?btn('Desfazer exclusão','restore-delete','quiet'):'';
+ app.innerHTML=(update||undo?'<div class="header-actions">'+update+undo+'</div>':'')
+  +(open&&!['home','execute'].includes(view)?'<div class="return-banner"><div><span>'+esc(open.name)+'</span></div>'+btn('Continuar','resume','primary',{id:open.id},'play')+'</div>':'')
+  +'<main id="main">'+content+'</main>'
+  +(view==='execute'?'':'<nav aria-label="Navegação principal">'+Object.entries(pages).map(([id,[label,symbol]])=>'<button data-act="nav" data-to="'+id+'" '+(navPage===id?'aria-current="page"':'')+'>'+icon(symbol)+'<span>'+label+'</span></button>').join('')+'</nav>');
+ const apply=app.querySelector('#apply-update');if(apply)apply.hidden=!registration?.waiting;
+ syncRestView();updateClock();keepScreen();
 }
-function timeDetails(s) {
-  if(!s.steps.length) return '';
-  const t=timingSummary(s,s.state==='COMPLETED' ? Date.now() : s.updatedAt || Date.now());
-  const duration=n=>n==null ? 'Indisponível' : fmt(Math.floor(n));
-  return `<section class="time-details"><h2>Tempos do treino</h2><dl><div><dt>Tempo total</dt><dd>${duration(t.totalSeconds)}</dd></div>${t.available ? [['Tempo ativo',t.active],['Descanso real (inclui excedentes)',t.rest],['Preparação / transições',t.preparation],['Pausas manuais',t.pause]].map(([label,value])=>`<div><dt>${label}</dt><dd>${duration(value)}</dd></div>`).join('') : '<p class="muted small">Tempo ativo, preparação, pausas e descanso completo indisponíveis nesta sessão antiga.</p>'}</dl>${t.partial ? '<p class="muted small">Medição parcial: categorias disponíveis somente a partir da retomada na versão atual. Tempos anteriores não foram estimados.</p>' : ''}
-    ${s.rests.length ? `<details><summary>Intervalos de descanso (${s.rests.length})</summary>${s.rests.map((r,i)=>`<p>Intervalo ${i+1} · após a etapa ${r.afterStep+1}<br>Programado: ${duration(r.plannedSeconds)} · excedente: ${r.excessSeconds==null ? 'indisponível (registro antigo)' : duration(r.excessSeconds)} · ${r.excessSeconds==null ? 'tempo registrado' : 'descanso real'}: ${duration(r.actualSeconds)}</p>`).join('')}</details>` : ''}</section>`;
+async function mutate(fn,{scroll=false}={}){
+ if(!session)throw Error('Abra uma sessão primeiro.');
+ await flushEdit();
+ const transient=structuredClone(session);
+ fn(transient,Date.now());
+ await commit(transient,true);render();
+ if(scroll)window.scrollTo(0,0);
 }
-async function history() {
-  view = 'history'; sessions = await allSessions();
-  shell(`<div class="eyebrow">SEU CAMINHO ATÉ AQUI</div><div class="history-heading"><h1>Histórico.</h1>${sessions.length && !selecting ? button('Selecionar','select-history','text-button') : ''}</div><p class="muted">Resultados reais, registrados por você.</p>
-    ${selecting ? `<div class="selection-tools">${button(`Excluir selecionados (${selectedIds.size})`,'delete-selected','secondary',selectedIds.size ? '' : 'disabled')}${button('Cancelar','cancel-selection','text-button')}</div>` : ''}
-    ${sessions.length ? `<label>Comparar um exercício<select id="compare"><option value="">Escolha um exercício</option>${[...new Map(sessions.flatMap(s => s.results.map(r => [r.exerciseId, r.name]))).entries()].map(([id,name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('')}</select></label><div id="comparison"></div>${sessions.sort((a,b) => b.startedAt-a.startedAt).map(s => `<div class="history-entry">${selecting ? `<label class="session-select"><input type="checkbox" data-session-select="${esc(s.id)}" ${selectedIds.has(s.id) ? 'checked' : ''} aria-label="Selecionar ${esc(s.name)} de ${date(s.startedAt)}"></label>` : ''}<details class="history-card"><summary><span><strong>${esc(s.name)}</strong><small>${date(s.startedAt)} · ${esc(s.status)}</small></span><b>${s.results.length}/${s.steps.length}</b></summary><p>Rotina ${esc(s.version)}</p>${timeDetails(s)}${resultList(s,true)}<p>Cardio: ${esc(s.cardio.name)} · previsto ${fmt(s.cardio.plannedSeconds)} · realizado ${fmt(cardioElapsed(s.cardio))} · ${esc(s.cardio.state === 'COMPLETED' ? 'concluído' : s.cardio.state === 'READY' ? 'não iniciado' : 'em andamento / pausado')}</p>${!s.finalized ? button('RETOMAR SESSÃO', 'recover', 'secondary', `data-id="${esc(s.id)}"`) : ''}${button('Excluir esta sessão','delete-one','text-button danger',`data-id="${esc(s.id)}"`)}</details></div>`).join('')}` : '<section class="empty"><span>↗</span><h2>O primeiro passo conta.</h2><p>Suas sessões aparecerão aqui depois de começar um treino.</p></section>'}`, true);
+async function newSession(s){
+ await commit(s,true);session=s;go('execute');
 }
-async function evolution() {
-  view='evolution';sessions=await allSessions();
-  const choices=new Map(Object.values(WORKOUTS).flatMap(w=>w.exercises.map(e=>[e.id,e.name])));
-  for(const s of sessions) for(const r of s.results) choices.set(r.exerciseId,r.name);
-  filters.exercise ||= choices.keys().next().value;
-  const anchor=new Date(`${filters.week}T12:00:00`); weeks=weeklyConsistency(sessions,+anchor);
-  points=exerciseProgress(sessions,filters.exercise,filters);
-  const unilateral=sessions.some(s=>s.results.some(r=>r.exerciseId===filters.exercise && r.right!=null));
-  shell(`<div class="eyebrow">SEUS RESULTADOS REAIS</div><h1>Evolução.</h1><section class="settings-section"><h2>Consistência semanal</h2><p class="muted small">Força e core: 6 treinos programados por semana. Cada dia cumprido conta uma vez; treinos adicionais aparecem como extras. Cardio é contado separadamente.</p><label>Semanas até a data<input id="week-anchor" type="date" value="${filters.week}"></label>${weekChart(weeks)}<p class="chart-legend"><span>● Programados cumpridos</span><span class="muted">● Extras</span></p><p id="week-info" class="chart-info">Toque em uma semana para ver os detalhes.</p></section>
-    <section class="settings-section"><h2>Por exercício</h2><label>Exercício<select id="evolution-exercise">${[...choices].map(([id,name])=>`<option value="${esc(id)}" ${id===filters.exercise ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></label><div class="rep-grid"><label>Período<select id="evolution-range">${[['month','Mês atual'],['30','Últimos 30 dias'],['90','Últimos 90 dias'],['all','Todo o histórico']].map(([key,label])=>`<option value="${key}" ${filters.range===key ? 'selected' : ''}>${label}</option>`).join('')}</select></label><label>Métrica<select id="evolution-metric"><option value="reps" ${filters.metric==='reps' ? 'selected' : ''}>Repetições</option><option value="seconds" ${filters.metric==='seconds' ? 'selected' : ''}>Tempo (segundos)</option></select></label></div>${unilateral ? `<label>Lado comparado<select id="evolution-side"><option value="right" ${filters.side==='right' ? 'selected' : ''}>Direito</option><option value="left" ${filters.side==='left' ? 'selected' : ''}>Esquerdo</option></select></label>` : ''}${exerciseChart(points,filters.metric)}<p class="muted small">Referência: maior resultado válido por sessão; no empate, maior carga na mesma série. Carga ausente é desconhecida e deixa uma lacuna no gráfico. Toque em um ponto para ver o registro.</p><p id="point-info" class="chart-info">${points.length} sessões com dados disponíveis.</p></section>`,true);
+async function resumeAction(id){
+ const found=findSession(id);if(!found)return;
+ let s=legacy(found)?resumeLegacy(found):structuredClone(found);
+ if(isOpen(s)&&updateTime(s))touchUpdate=true;
+ if(legacy(found)||touchUpdate)await commit(s,true);
+ touchUpdate=false;session=s;go('execute');
 }
-function settingsPage() {
-  view = 'settings'; const exercises = Object.values(WORKOUTS).flatMap(w => w.exercises);
-  shell(`<div class="eyebrow">DO SEU JEITO</div><h1>Ajustes.</h1>${session && !session.finalized ? button('VOLTAR À SESSÃO','return-session','secondary') : ''}<form id="settings-form"><section class="settings-section"><h2>Aparência</h2><label>Tema<select id="theme-choice" name="theme">${[['default','Padrão'],['light','Claro'],['dark','Escuro']].map(([v,label])=>'<option value="'+v+'" '+((settings.theme||'default')===v?'selected':'')+'>'+label+'</option>').join('')}</select></label><p class="muted small">Aplicado e salvo imediatamente. O descanso concluído fica vermelho em todos os temas.</p></section><section class="settings-section"><h2>Sua manhã</h2><div class="rep-grid"><label>Início habitual<input type="time" name="start" value="${settings.start}" required></label><label>Retorno para casa<input type="time" name="deadline" value="${settings.deadline}" required></label></div><label class="toggle"><span>Vibrar ao terminar o descanso</span><input type="checkbox" name="vibration" ${settings.vibration ? 'checked' : ''}></label><label class="toggle"><span>Tentar manter a tela ligada</span><input type="checkbox" name="wakeLock" ${settings.wakeLock ? 'checked' : ''}></label><p class="muted small">${'wakeLock' in navigator ? 'Tela ligada quando o navegador permitir.' : 'Este navegador não oferece controle de tela ligada.'} Vibração e avisos podem não funcionar com a tela bloqueada. Sons desativados.</p></section><section class="settings-section"><h2>Descansos em segundos</h2><p class="muted small">Aplicados a novas sessões. Sessões em andamento preservam seus tempos.</p>${[['transition','Transição entre exercícios de força'],['circuitRest','Entre exercícios de core'],['roundRest','Entre voltas de core']].map(([key,label]) => `<label class="rest-setting"><span>${label}</span><input type="number" name="${key}" min="0" max="600" required value="${settings[key]}"></label>`).join('')}<details><summary>Descansos individuais de força</summary>${exercises.filter(e => e.rest !== 10).map(e => `<label class="rest-setting"><span>${esc(e.name)}</span><input type="number" name="rest-${e.id}" min="0" max="600" required value="${settings.rests[e.id] ?? e.rest}"></label>`).join('')}</details>${button('Restaurar descansos padrão', 'reset-rests', 'text-button')}</section><button type="submit" class="primary">SALVAR AJUSTES</button></form><section class="settings-section"><h2>Backup dos seus dados</h2><p class="muted">Faça uma cópia antes de trocar de celular ou limpar os dados do navegador.</p>${button('EXPORTAR BACKUP JSON', 'export', 'secondary')}<label class="file-label">IMPORTAR BACKUP JSON<input type="file" id="import" accept="application/json,.json"></label></section><details class="settings-section"><summary>Créditos e imagens</summary><p>Ilustrações: <a href="https://github.com/bryllim/workout-guide" target="_blank" rel="noopener">Workout Guide, Bryl Lim</a>; poses derivadas de Everkinetic. Licença <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener">CC BY-SA 4.0</a>. Arquivos locais, sem alterações. Correspondências e atribuições por quadro em <a href="./assets/image-credits.json">image-credits.json</a> e <a href="./IMAGENS.md">documentação</a>.</p><p>Exercícios sem imagem verificada mostram uma apresentação neutra e instrução técnica.</p></details>${registration?.waiting ? button('APLICAR ATUALIZAÇÃO', 'update', 'secondary') : ''}`, true);
-  document.querySelector('[name="vibration"]').closest('label').insertAdjacentHTML('afterend',`<label>Padrão de vibração<select name="vibrationMode"><option value="short" ${settings.vibrationMode==='short' ? 'selected' : ''}>Curta</option><option value="long" ${settings.vibrationMode==='long' ? 'selected' : ''}>Longa · cerca de 4 segundos</option></select></label>${button('Testar vibração','test-vibration','secondary')}`);
-  document.querySelector('main').insertAdjacentHTML('beforeend',`<section class="settings-section"><h2>Instalação e offline</h2><p class="muted small">${navigator.serviceWorker?.controller ? 'Cache ativo neste navegador.' : 'Aguarde o cache inicial com internet.'} Para instalar, use o menu do Chrome no endereço HTTPS publicado. Não é necessário limpar os dados do site.</p>${deferredInstall ? button('INSTALAR APLICATIVO','install','secondary') : ''}<p class="muted small">Versão da aplicação: 1.2.0</p></section>`);
+const alertPattern=()=>data.prefs.vibrationMode==='short'?[100,50,100]:[300,200,300,200,300,200,300,200,300,200,300,200,300];
+function armSound(){
+ if(!data?.prefs.sound||!(window.AudioContext||window.webkitAudioContext))return;
+ audio ||= new (window.AudioContext||window.webkitAudioContext)();
+ audio.resume().catch(()=>{});
 }
-function vibrationPattern(mode=settings.vibrationMode) { return mode==='short' ? [100,50,100] : [350,250,350,250,350,250,350,250,350,250,350,250,350]; }
-async function notifyRest() {
-  if(session?.state!=='REST_FINISHED' || session.restSkipped || session.restAlerted) return;
-  session.restAlerted=true; await persist();
-  if(settings.vibration && navigator.vibrate) navigator.vibrate(vibrationPattern());
+function signal(){
+ if(data.prefs.vibration)navigator.vibrate?.(alertPattern());
+ if(data.prefs.sound&&audio?.state==='running'){
+  const oscillator=audio.createOscillator(),gain=audio.createGain();
+  oscillator.frequency.value=650;gain.gain.setValueAtTime(.12,audio.currentTime);gain.gain.exponentialRampToValueAtTime(.001,audio.currentTime+.35);
+  oscillator.connect(gain);gain.connect(audio.destination);oscillator.start();oscillator.stop(audio.currentTime+.36);
+ }
 }
-async function wakeControl() {
-  const active = settings?.wakeLock && session && (!['PAUSED','COMPLETED'].includes(session.state) || session.cardio.state === 'ACTIVE') && document.visibilityState === 'visible';
-  if (!active && wake) { await wake.release().catch(() => {}); wake = null; }
-  if (active && !wake && 'wakeLock' in navigator) try { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => wake = null); } catch { /* Navegador pode negar em economia de bateria. */ }
+function updateClock(){
+ if(!session||state.page!=='execute')return;
+ const now=Date.now(),start=app.querySelector('[data-work-time]'),budget=app.querySelector('[data-budget]'),hint=app.querySelector('[data-budget-hint]');
+ const t=(now-session.startedAt)/1000,delta=3300-t;
+ if(start)start.textContent=clock(t);
+ if(budget)budget.textContent=delta>=0?clock(delta)+' até 55 min':clock(-delta)+' além dos 55 min';
+ if(hint){
+  hint.hidden=delta>600;
+  hint.textContent=delta>=0?clock(delta)+' até 55 min':'55 min atingidos';
+ }
+ const dial=app.querySelector('[data-dial]');
+ const timer=dial&&workoutClock(session,now);
+ document.body.classList.toggle('rest-overdue',timer?.kind==='rest'&&!!timer.expired&&session.state!=='paused');
+ document.querySelector('meta[name="theme-color"]')?.setAttribute('content',session.state==='paused'?'#142a40':timer?.kind==='rest'&&timer.expired?'#ad2026':document.documentElement.dataset.theme==='light'?'#f0f2f3':'#0d0f10');
+ if(!timer)return;
+ const display=timer.kind==='elapsed'?clock(timer.seconds):signed(timer.seconds);
+ const digits=dial.querySelector('[data-clock]');
+ if(digits.textContent!==display)digits.textContent=display;
+ dial.querySelector('[data-clock-label]').textContent=session.state==='paused'?(timer.kind==='elapsed'?'Tempo da série':timer.kind==='rest'?'Descanso':'Tempo restante'):timer.label;
+ dial.classList.toggle('expired',!!timer.expired);
+ if(timer.remaining!==null)dial.querySelector('.ring-fill')?.setAttribute('stroke-dashoffset',String(100*(1-timer.remaining)));
+ if(timer.kind==='rest'){
+  const r=restInfo(session,now);
+  const info=app.querySelector('[data-rest-info]');if(info)info.textContent=restLabel(r);
+  const skip=app.querySelector('[data-act="rest-skip"]');if(skip)skip.hidden=r.left<=0;
+ }
 }
-function render() { if (view === 'workout') workout(); else if (view === 'summary') summary(); wakeControl(); }
-async function handle(action, el) {
-  switch (action) {
-    case 'home': if (session && !['PAUSED','COMPLETED'].includes(session.state)) { pause(session); await persist(); } if (session?.cardio.state === 'ACTIVE') { cardioAction(session, 'pause'); await persist(); } sessions = await allSessions(); home(); break;
-    case 'history': await history(); break;
-    case 'evolution': await evolution(); break;
-    case 'select-history': selecting=true;selectedIds.clear();await history();break;
-    case 'cancel-selection': selecting=false;selectedIds.clear();await history();break;
-    case 'delete-one': case 'delete-selected': {
-      const ids=action==='delete-one' ? [el.dataset.id] : [...selectedIds]; if(!ids.length) return;
-      if(!confirm(`Excluir ${ids.length} ${ids.length===1 ? 'sessão' : 'sessões'} e seus registros de cardio? As demais sessões e configurações serão preservadas.`)) {selecting=false;selectedIds.clear();await history();return;}
-      await writes;await deleteSessions(ids);if(session && ids.includes(session.id)) session=null;selecting=false;selectedIds.clear();await history();notice('Sessões selecionadas excluídas.');break;
-    }
-    case 'point-info': {
-      const p=points[Number(el.dataset.index)];if(!p) return;
-      document.querySelector('#point-info').innerHTML=`<strong>${date(p.date)} · ${esc(p.name)}</strong><br>${p.value} ${filters.metric==='seconds' ? 'segundos' : 'repetições'}${p.side ? ` · lado ${p.side==='right' ? 'direito' : 'esquerdo'}` : ''} · carga: ${p.load==null ? 'desconhecida' : `${p.load} kg`} · ${p.round ? `volta ${p.round}` : `série ${p.set}`} · ${esc(p.status)}`;break;
-    }
-    case 'week-info': {
-      const w=weeks[Number(el.dataset.index)];if(!w) return;document.querySelector('#week-info').textContent=`Semana de ${new Date(w.from).toLocaleDateString('pt-BR')}: ${w.completed}/${w.scheduled} programados cumpridos, ${w.extras} treinos extras e ${w.cardios} sessões de cardio concluídas.`;break;
-    }
-    case 'test-vibration': {
-      const mode=document.querySelector('[name="vibrationMode"]').value;
-      if(!navigator.vibrate) notice('Este navegador não oferece vibração.');else notice(navigator.vibrate(vibrationPattern(mode)) ? 'Pedido de vibração enviado. Confira no aparelho.' : 'O navegador não aceitou o pedido de vibração.');break;
-    }
-    case 'settings': settingsPage(); break;
-    case 'return-session': view=session.state==='COMPLETED'?'summary':'workout';render();break;
-    case 'finish-side': session.completedSides ||= {};session.completedSides[el.dataset.side]=true;el.disabled=true;el.setAttribute('aria-pressed','true');el.textContent='✓ '+el.textContent;document.querySelector('[data-action="finish-set"]').disabled=!(session.completedSides.right && session.completedSides.left);await persist();break;
-    case 'finish-set': finishExecution(session);await persist();render();break;
-    case 'use-load': {const form=el.closest('.record-form');form.elements.load.value=el.dataset.load;if(readRecord(form))await persist();form.querySelector('[data-record-status]').textContent='Salvo neste dispositivo.';break;}
-    case 'new': {
-      if (resumable() && !confirm('Existe uma sessão salva. Criar outra sessão? A anterior continuará no histórico.')) return;
-      session = createSession(selected, settings); await persist(); view = selected ? 'workout' : 'summary'; render(); break;
-    }
-    case 'recover': session = sessions.find(s => s.id === el.dataset.id); if (!session) return; if(session.state!=='COMPLETED') initializeTiming(session,Date.now());if(session.state==='REST_FINISHED' && session.restTrackingVersion!==2) session.restAlerted=true; if (session.state === 'PAUSED') resume(session); tick(session); await persist(); view = session.state === 'COMPLETED' ? 'summary' : 'workout'; render(); break;
-    case 'start': if(navigator.vibrate) navigator.vibrate(0);start(session); await persist(); workout(); break;
-    case 'pause': pause(session); await persist(); render(); break;
-    case 'resume': resume(session); await persist(); render(); break;
-    case 'skip-rest': finishRest(session); await persist(); updateRestScreen(); break;
-    case 'add15': case 'add30': if (session.state === 'RESTING') { const sec = action === 'add15' ? 15 : 30; session.timerEnd += sec*1000; session.restPlannedSeconds += sec; await persist(); document.querySelector('#rest-progress').max=session.restPlannedSeconds;updateRestScreen(); } break;
-    case 'abandon': if (!confirm('Encerrar esta sessão antes de completar todas as séries? Seus resultados serão preservados.')) return; endWorkout(session);await persist(); summary(); break;
-    case 'cardio-start': {
-      if (session.cardio.state === 'READY') { const target = Number(document.querySelector('#cardio-target').value); if (!Number.isInteger(target) || target < 1 || target > 240) throw new Error('Escolha uma meta de 1 a 240 minutos.'); session.cardio.sessionTargetSeconds = target*60; }
-      cardioAction(session, 'start'); await persist(); summary(); break;
-    }
-    case 'cardio-pause': cardioAction(session, 'pause'); await persist(); summary(); break;
-    case 'cardio-finish': cardioAction(session, 'finish'); await persist(); summary(); break;
-    case 'finalize': if (session.cardio.state === 'ACTIVE') { if (!confirm('Concluir o cardio e finalizar a sessão agora?')) return; cardioAction(session,'finish'); } else if (session.cardio.state === 'PAUSED') cardioAction(session,'finish'); session.finalized = true; session.endedAt ||= Date.now(); if (!session.steps.length && session.cardio.state !== 'COMPLETED') session.status = 'interrompido'; await persist(); session = null; sessions = await allSessions(); home(); break;
-    case 'export': {
-      await writes; const b = { format:'meu-treino', schema:1, exportedAt:Date.now(), settings, sessions:await allSessions() }; const url = URL.createObjectURL(new Blob([JSON.stringify(b,null,2)], {type:'application/json'})); const a = document.createElement('a'); a.href = url; a.download = `meu-treino-backup-${new Date().toISOString().slice(0,10)}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(url),1000); break;
-    }
-    case 'reset-rests': settings = {...settings, rests:{}, transition:45, circuitRest:10, roundRest:60}; await saveSettings(settings); settingsPage(); notice('Descansos padrão restaurados.'); break;
-    case 'edit-result': {
-      const s = session?.id===el.dataset.id ? session : sessions.find(x => x.id === el.dataset.id), index = Number(el.dataset.index), r = s.results[index];
-      const dialog = document.createElement('dialog'); dialog.innerHTML = `<form id="edit-form"><h2>Editar registro</h2><p>${esc(r.name)} · série ${r.set}</p>${r.durationSeconds != null ? `<label>Duração real (segundos)<input type="number" name="durationSeconds" min="0" max="36000" step="0.1" required value="${r.durationSeconds}"></label>` : repFields({unilateral:s.steps[index]?.exercise.unilateral || r.right != null || r.left != null},r)}${loadField(r)}<label>Observação<input name="side" maxlength="80" value="${esc(r.side)}"></label><button type="submit" class="primary">SALVAR REGISTRO</button>${button('Cancelar','close-dialog','secondary')}</form>`; document.body.append(dialog); dialog.showModal();
-      dialog.querySelector('form').onsubmit = async ev => { ev.preventDefault(); const f = new FormData(ev.target); const updated = {...r}; for (const key of ['reps','right','left','durationSeconds','load']) if (f.has(key)) updated[key] = f.get(key) === '' ? null : Number(f.get(key)); updated.side = f.get('side'); try { updateResult(s,index,updated);if(s===session) await persist();else await saveSession(s); dialog.remove(); if(view==='summary')summary();else await history(); } catch(err) { notice(err.message); } }; break;
-    }
-    case 'close-dialog': el.closest('dialog').remove(); break;
-    case 'install': if(!deferredInstall) return;await deferredInstall.prompt(); deferredInstall = null; home(); break;
-    case 'update': if (session && !session.finalized && (!['PAUSED','COMPLETED'].includes(session.state) || session.cardio.state==='ACTIVE')) { notice('Pause a sessão antes de atualizar.'); return; } await writes; registration.waiting?.postMessage('SKIP_WAITING'); break;
-  }
-  wakeControl();
+async function tick(){
+ if(!session||busy)return;
+ restIdle();
+ updateClock();
+ const now=Date.now(),alarm=session.state==='rest'&&!session.alerted&&!session.restSkipped&&restInfo(session,now).left<=0;
+ const timed=session.state==='active'&&session.timerEnd&&now>=session.timerEnd;
+ if(!alarm&&!timed)return;
+ busy=true;
+ try{
+  await flushEdit();
+  const next=structuredClone(session);
+  if(alarm)next.alerted=true;
+  if(timed)updateTime(next,now);
+  await commit(next,true);
+  if(timed&&state.page==='execute')render();else updateClock();
+  if(!document.hidden)signal();
+ }catch(error){say(error.message||'O cronômetro não pôde salvar a transição.');}
+ finally{busy=false;}
 }
-app.addEventListener('click', async ev => {
-  const el = ev.target.closest('[data-action]'); if (!el) return; ev.preventDefault(); if (busy) return; busy = true;
-  try { await handle(el.dataset.action, el); } catch(err) { notice(err.message || 'Não foi possível salvar os dados.'); } finally { busy = false; }
-});
-document.addEventListener('click', ev => { const el = ev.target.closest('[data-action="close-dialog"]'); if (el) el.closest('dialog').remove(); });
-app.addEventListener('submit', async ev => {
-  ev.preventDefault(); if (busy) return; busy = true;
-  try {
-    if (ev.target.id === 'settings-form') { const f = new FormData(ev.target); const next = {...settings, rests:{},vibrationMode:f.get('vibrationMode'),theme:f.get('theme')}; for (const key of ['start','deadline']) next[key] = f.get(key); for (const key of ['vibration','wakeLock']) next[key] = f.has(key); for (const key of ['transition','circuitRest','roundRest']) next[key] = Number(f.get(key)); for (const [key,value] of f) if (key.startsWith('rest-')) next.rests[key.slice(5)] = Number(value); validateBackup({format:'meu-treino', schema:1, settings:next, sessions:[]}); await saveSettings(next); settings = next; notice('Ajustes salvos.'); }
-  } catch(err) { notice(err.message); } finally { busy = false; }
-});
-app.addEventListener('input', ev => {
-  const form=ev.target.closest('.record-form');if(!form || !session)return;
-  try {if(readRecord(form))persist().then(()=>{if(form.isConnected)form.querySelector('[data-record-status]').textContent='Salvo neste dispositivo.';if(view==='summary')document.querySelector('.result-list').outerHTML=resultList(session,true);}).catch(err=>notice(err.message));}catch(err){notice(err.message);}
-});
-app.addEventListener('error',ev=>{
-  if(ev.target.id!=='exercise-image') return;
-  const e=current(session)?.exercise;if(!e) return;brokenImages.add(e.image);
-  const container=ev.target.closest('.demo');container.classList.add('pending');container.innerHTML=`<span class="pending-symbol">↔</span><strong>${esc(e.name)}</strong><span>DEMONSTRAÇÃO INDISPONÍVEL</span>`;
-  document.querySelector('.image-note')?.remove();
-},true);
-app.addEventListener('keydown',ev=>{const target=ev.target.closest('svg [data-action]');if(target && ['Enter',' '].includes(ev.key)) {ev.preventDefault();target.dispatchEvent(new MouseEvent('click',{bubbles:true}));}});
-app.addEventListener('change', async ev => {
-  if(ev.target.id==='theme-choice') {try {const next={...settings,theme:ev.target.value};await saveSettings(next);settings=next;applyTheme();notice('Tema salvo.');}catch(err){notice(err.message);}return;}
-  if(ev.target.hasAttribute('data-session-select')) {const id=ev.target.dataset.sessionSelect;if(ev.target.checked) selectedIds.add(id);else selectedIds.delete(id);const b=document.querySelector('[data-action="delete-selected"]');b.disabled=!selectedIds.size;b.textContent=`Excluir selecionados (${selectedIds.size})`;}
-  const filterIds={'evolution-exercise':'exercise','evolution-range':'range','evolution-metric':'metric','evolution-side':'side','week-anchor':'week'};
-  if(filterIds[ev.target.id]) {filters[filterIds[ev.target.id]]=ev.target.value;if(ev.target.id==='evolution-exercise'){const e=Object.values(WORKOUTS).flatMap(w=>w.exercises).find(e=>e.id===filters.exercise);filters.metric=e?.seconds ? 'seconds' : 'reps';}await evolution();}
-  if (ev.target.id === 'workout-choice') { selected = ev.target.value || null; home(); }
-  if (ev.target.id === 'compare') { const id = ev.target.value; document.querySelector('#comparison').innerHTML = id ? `<div class="comparison">${sessions.filter(s => s.results.some(r => r.exerciseId === id)).sort((a,b) => a.startedAt-b.startedAt).map(s => `<p><strong>${date(s.startedAt)}</strong><br>${s.results.filter(r => r.exerciseId === id).map(r => `${r.durationSeconds != null ? `${Math.round(r.durationSeconds)}s` : r.right != null ? `D ${r.right}/E ${r.left}` : `${r.reps} reps`}${r.load != null ? ` (${r.load} kg)` : ''}`).join(' · ')}</p>`).join('')}</div>` : ''; }
-  if (ev.target.id === 'import') {
-    try { const file = ev.target.files[0]; if (!file) return; if (file.size > 20000000) throw new Error('Backup muito grande (máximo 20 MB).'); const b = validateBackup(JSON.parse(await file.text())); if (!confirm(`Substituir todos os dados deste dispositivo por ${b.sessions.length} sessões e as configurações do backup? Exporte os dados atuais antes, se necessário.`)) return; await writes; await importBackup(b); settings = {...DEFAULTS,...b.settings}; sessions = await allSessions(); session = null;selecting=false;selectedIds.clear(); home(); notice('Backup restaurado sem duplicações.'); } catch(err) { notice(`Não foi possível importar: ${err.message}`); }
-  }
-});
-async function timerTick() {
-  if (busy || !session || session.finalized) return;
-  if (tick(session)) {
-    busy = true; try { await persist();await notifyRest(); if(session.state==='REST_FINISHED' && document.querySelector('[data-rest-controls]'))updateRestScreen();else render(); } catch(err) { notice(err.message); } finally { busy = false; } return;
-  }
-  if(view==='workout' && session.state==='REST_FINISHED' && !session.restSkipped && !session.restAlerted) {busy=true;try {await notifyRest();}catch(err){notice(err.message);}finally{busy=false;}return;}
-  const remaining = (session.timerEnd-Date.now())/1000;
-  document.querySelectorAll('[data-timer]').forEach(e => e.textContent = ['RESTING','REST_FINISHED'].includes(session.state) ? signedRest(session) : fmt(remaining));
-  for (const id of ['rest-progress','timed-progress']) { const p = document.getElementById(id); if (p) p.value = Math.max(0,id==='rest-progress' ? restRemaining(session) : remaining); }
-  const excess=document.querySelector('[data-rest-excess]');if(excess) excess.textContent=session.state==='REST_FINISHED' ? `Excedente: ${fmt(Math.floor(restStats(session).excessSeconds))} · descanso real: ${fmt(Math.floor(restStats(session).actualSeconds))}` : `Programado: ${fmt(session.restPlannedSeconds)}`;
-  document.querySelectorAll('[data-cardio]').forEach(e => e.textContent = fmt(cardioElapsed(session.cardio)));
-  if (view === 'summary' && session.cardio.state === 'ACTIVE' && !session.cardio.targetNotified && cardioElapsed(session.cardio) >= (session.cardio.sessionTargetSeconds || session.cardio.plannedSeconds)) { session.cardio.targetNotified = true; await persist(); notice('Meta de cardio atingida. Conclua quando decidir.'); }
+async function keepScreen(){
+ const active=data?.prefs.wakeLock&&!document.hidden&&session&&['active','rest','transition','due'].includes(session.state);
+ if(!active&&wake){const current=wake;wake=null;await current.release().catch(()=>{});}
+ if(active&&!wake&&!wakePending&&navigator.wakeLock){
+  wakePending=true;
+  try{const handle=await navigator.wakeLock.request('screen');wake=handle;handle.addEventListener('release',()=>{if(wake===handle)wake=null;});}
+  catch{ /* Sistema ou navegador pode recusar. */ }
+  finally{wakePending=false;}
+ }
 }
-setInterval(() => {
-  if(view==='settings' && registration?.waiting && !document.querySelector('[data-action="update"]')) document.querySelector('main')?.insertAdjacentHTML('beforeend',button('APLICAR ATUALIZAÇÃO','update','secondary'));
-  timerTick(); const left = deadlineRemaining(settings || DEFAULTS); const line = document.querySelector('.morning'); if (!line) return;
-  line.classList.toggle('urgent', left <= 300); line.classList.toggle('short', left > 300 && left <= 900);
-  document.querySelector('[data-clock]').textContent = new Date().toLocaleTimeString('pt-BR', {hour:'2-digit',minute:'2-digit',hour12:false});
-  document.querySelector('[data-limit]').textContent = left > 0 ? `${Math.floor(left/60)} min até ${(settings || DEFAULTS).deadline}` : `Horário-limite ${(settings || DEFAULTS).deadline} atingido`;
-}, 250);
-let frame = 1;
-setInterval(() => { const img = document.querySelector('#exercise-image'); if (!img || matchMedia('(prefers-reduced-motion: reduce)').matches) return; frame = frame % 3 + 1; img.src = img.src.replace(/frame-\d\.svg$/, `frame-${frame}.svg`); }, 1600);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { timerTick(); wakeControl(); } });
-window.addEventListener('beforeunload', ev => { if (session && (view === 'workout' || session.cardio.state === 'ACTIVE')) { ev.preventDefault(); ev.returnValue = ''; } });
-window.addEventListener('beforeinstallprompt', ev => { ev.preventDefault(); deferredInstall = ev; if (view === 'home') home(); });
-try { await openDB(); settings = {...DEFAULTS, ...await getSettings()}; sessions = await allSessions(); home(); }
-catch { app.innerHTML = '<main><h1>Armazenamento indisponível.</h1><p>Permita dados de sites neste navegador e recarregue. O app precisa salvar seus registros antes de iniciar um treino.</p></main>'; }
-if ('serviceWorker' in navigator) {
-  let wasControlled = !!navigator.serviceWorker.controller, refreshing=false;
-  // Escute antes do registro para não perder a primeira ativação.
-  navigator.serviceWorker.addEventListener('controllerchange',()=>{
-    if(!wasControlled) {wasControlled=true;return;}
-    if(!refreshing) {refreshing=true;location.reload();}
+function resultValues(form){
+ const f=new FormData(form),x={};
+ for(const key of ['load','reps','left','right','rir','duration'])if(f.has(key))x[key]=getNum(f,key);
+ for(const key of ['kind','convention','technique','note'])if(f.has(key))x[key]=str(f,key);
+ if(f.has('discomfort'))x.discomfort=str(f,'discomfort')===''?null:f.get('discomfort')==='yes';
+ return x;
+}
+function queueInline(form){
+ const row=Number(form.dataset.index),out=form.querySelector('.save-state');
+ if(!form.checkValidity()){out.textContent='Confira os campos antes de continuar.';return;}
+ const values=resultValues(form),id=session.id;out.textContent='Salvando…';
+ if(loadDebounce)clearTimeout(loadDebounce.timer);
+ const save=()=>{
+  loadDebounce=null;
+  queuedEdit=queuedEdit.catch(()=>{}).then(async()=>{
+   const source=findSession(id);
+   if(!source?.results[row])return;
+   const copy=structuredClone(source);editResult(copy.results[row],values);await commit(copy);
+   const badge=form.closest('.quick-result')?.querySelector('.set-badge');
+   if(badge)badge.textContent={effective:'Efetiva',warmup:'Aquecimento',extra:'Extra',suspended:'Suspensa'}[copy.results[row].kind]||'Série';
+   if(out.isConnected)out.textContent='Salvo neste dispositivo.';
+   pendingSaveError=null;
+  }).catch(error=>{
+   pendingSaveError=error;
+   if(out.isConnected){
+    out.textContent='Falha ao salvar. Confira o armazenamento e edite o campo para tentar novamente. ';
+    out.insertAdjacentHTML('beforeend',btn('Descartar edição','discard-edit','quiet'));
+   }
+   say(error.message);
   });
-  try {
-    registration=await navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'});
-    registration.addEventListener('updatefound',()=>{
-      const worker=registration.installing;
-      worker?.addEventListener('statechange',()=>{if(worker.state==='installed' && navigator.serviceWorker.controller) notice('Atualização disponível nos Ajustes.');});
-    });
-  } catch {notice('Cache offline indisponível. Use HTTPS ou localhost.');}
+ };
+ loadDebounce={timer:setTimeout(save,180),save};
 }
+async function flushEdit(){
+ if(loadDebounce){clearTimeout(loadDebounce.timer);loadDebounce.save();}
+ await queuedEdit;
+ if(pendingSaveError)throw pendingSaveError;
+}
+function updateChest(form){
+ const alert=form.querySelector('[data-chest-alert]');
+ if(alert)alert.hidden=!(form.elements.painRegion.value==='chest'&&(form.elements.effort.checked||['strength','bike','run','bjj','mobility','recreation'].includes(form.elements.painActivity.value)));
+}
+async function compress(file,limit=1200){
+ if(!file||!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>20e6)throw Error('Escolha uma imagem JPG, PNG ou WebP de até 20 MB.');
+ const url=URL.createObjectURL(file);
+ try {
+  const img=new Image();img.src=url;await img.decode();
+  const ratio=Math.min(1,limit/Math.max(img.width,img.height));
+  const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(img.width*ratio));canvas.height=Math.max(1,Math.round(img.height*ratio));
+  const ctx=canvas.getContext('2d');ctx.fillStyle='#171717';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);
+  return canvas.toDataURL('image/jpeg',.82);
+ }finally{URL.revokeObjectURL(url);}
+}
+function recordDialog(kind,extra={}){
+ modal(activityNames[kind]||'Atividade',recordForm(kind,extra));
+ updateChest(modalBody.querySelector('form'));
+}
+function detailsRecord(r){
+ const labels={weight:'Peso (kg)',...measurements,duration:'Duração (min)',distance:'Distância (km)',effort:'Esforço percebido',rolls:'Rolas',fightTime:'Luta (min)',techniques:'Técnicas',difficulties:'Dificuldades',discomfort:'Desconforto',sleep:'Sono (h)',quality:'Qualidade do sono',energy:'Disposição',fatigue:'Fadiga',stress:'Estresse',water:'Água (L)',creatine:'Creatina (g)',painIntensity:'Intensidade',note:'Observações'};
+ const fields={...r,painRegion:regions[r.painRegion],painActivity:activityNames[r.painActivity],trip:bikeTrips[r.trip],leg:bikeLegs[r.leg]};
+ const rows=Object.entries({...labels,painRegion:'Região',painActivity:'Atividade associada',trip:'Tipo de pedal',leg:'Trecho'}).filter(([key])=>fields[key]!=null&&fields[key]!==''&&typeof fields[key]!=='boolean');
+ const speed=r.kind==='bike'&&r.duration>0&&r.distance>0?'<p>Velocidade média: '+number(r.distance*60/r.duration)+' km/h.</p>':'';
+ modal(activityNames[r.kind]||'Revisão','<p>'+dateText(r.day)+' · '+statusNames[r.status]+'</p><dl>'+rows.map(([k,l])=>'<div><dt>'+esc(l)+'</dt><dd>'+esc(typeof fields[k]==='number'?number(fields[k],2):fields[k])+'</dd></div>').join('')+'</dl>'+speed
+  +(r.painRegion==='chest'&&r.effort?'<p class="alert">'+urgentText+'</p>':'')
+  +'<div class="actions">'+(r.kind==='review'?'':btn('Corrigir registro','record-edit','secondary',{id:r.id}))+btn('Exportar registro','record-export','secondary',{id:r.id})+btn('Excluir','delete','danger',{store:'records',id:r.id})+'</div>');
+}
+function collectPlan(form){
+ if(!form.reportValidity())throw Error('Confira os campos da ficha.');
+ const f=new FormData(form),base=data.plans[form.dataset.id],p=structuredClone(base);
+ p.name=str(f,'name');p.focus=str(f,'focus');p.note=str(f,'note');
+ p.rows=[...form.querySelectorAll('[data-plan-row]')].map(el=>{
+  const v=Object.fromEntries([...el.querySelectorAll('[name]')].map(n=>[n.name,n.value]));
+  const old=base.rows.find(r=>r.id===v.exercise);
+  const rest=old&&Array.isArray(old.rest)&&restForCurrent(old.rest)===Number(v.rest)?old.rest:Number(v.rest);
+  return {id:v.exercise,sets:Number(v.sets),min:Number(v.min),max:Number(v.max),rest,seconds:Number(v.seconds)||undefined,note:v.note,alternatives:old?.alternatives||[]};
+ });
+ if(!p.name||!p.focus||!validPlan(p,libraryNow()))throw Error('Confira os exercícios, séries e faixas de repetições.');
+ return p;
+}
+const restForCurrent=range=>range[0]===120?data.prefs.rangeLong:data.prefs.rangeShort;
+function csv(kind){
+ const cell=x=>{let s=String(x??'');if(typeof x==='string'&&/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};
+ const rows=kind==='sessions'?[['Data','Sessão','Exercício','Série','Tipo','Carga (kg)','Convenção','Repetições','Direita','Esquerda','RIR','Duração (s)','Observações'],...data.sessions.flatMap(s=>s.results.map(r=>[sessionDay(s),s.name,r.name,r.set,r.kind,r.load,conventions[r.convention],r.reps,r.right,r.left,r.rir,r.duration??r.durationSeconds,r.note]))]:
+ [['Data','Peso (kg)',...Object.values(measurements),'Observações'],...data.records.filter(r=>r.kind==='measurement').map(r=>[r.day,r.weight,...Object.keys(measurements).map(k=>r[k]),r.note])];
+ download('meu-treino-'+kind+'.csv','\ufeff'+rows.map(r=>r.map(cell).join(';')).join('\r\n'),'text/csv;charset=utf-8');
+}
+
+const actions={
+ nav:el=>go(el.dataset.to),day:el=>{state.day=el.dataset.day;render();},close:closeModal,
+ plan:el=>{state.plan=el.dataset.id;go('plans');},'plan-list':()=>{state.plan=null;render();},
+ prepare:el=>{if(currentOpen())return say('Retome a sessão em andamento antes de iniciar outra.');temporaryPlan=null;const p=data.plans[el.dataset.id];modal('Preparar treino '+p.id,prepareForm(p,{...data,library:libraryNow()}));},
+ 'plan-edit':el=>modal('Editar treino '+el.dataset.id,planForm(data.plans[el.dataset.id],libraryNow(),data.prefs)),
+ 'temporary-plan':el=>{if(currentOpen())throw Error('Já existe uma sessão em andamento.');temporaryPlan=collectPlan(el.form);modal('Preparar sessão personalizada',prepareForm(temporaryPlan,{...data,library:libraryNow()}));},
+ library:()=>modal('Biblioteca de exercícios',libraryForm(libraryNow(),data.prefs)),
+ 'add-plan-row':el=>{const ids=Object.fromEntries(Object.values(libraryNow()).map(e=>[e.id,e.name]));el.form.querySelector('[data-plan-rows]').insertAdjacentHTML('beforeend',exerciseRow({id:Object.keys(ids)[0],sets:2,min:8,max:12,rest:90},ids,data.prefs));},
+ 'move-row':el=>{const row=el.closest('fieldset'),neighbor=Number(el.dataset.delta)<0?row.previousElementSibling:row.nextElementSibling;if(!neighbor)return;if(Number(el.dataset.delta)<0)neighbor.before(row);else neighbor.after(row);},
+ 'remove-row':el=>el.closest('fieldset').remove(),
+ 'history-plan':el=>{state.history={kind:'strength',plan:el.dataset.id};go('history');},
+ 'history-reset':()=>{state.history={};render();},
+ 'history-day':el=>{state.history.day=state.history.day===el.dataset.day?'':el.dataset.day;state.history.calendar=true;render();},
+ month:el=>{const d=new Date((state.history.month||dayKey().slice(0,7))+'-01T12:00');d.setMonth(d.getMonth()+Number(el.dataset.delta));state.history.month=dayKey(d).slice(0,7);state.history.day='';state.history.calendar=true;render();},
+ 'progress-mode':el=>{state.progress.mode=el.dataset.mode;if(state.page!=='progress')go('progress');else render();},
+ 'progress-period':el=>{state.progress.period=el.dataset.period;render();},
+ 'progress-metric':el=>{state.progress.metric=el.dataset.metric;render();app.querySelector('[data-act="progress-metric"][aria-pressed="true"]')?.focus();},
+ 'activity-day':el=>{state.progress.activityDay=el.dataset.day;render();app.querySelector('.activity-grid [aria-pressed="true"]')?.focus();},
+ 'activity-month':el=>{
+  const current=el.dataset.month;
+  const d=new Date(current+'-01T12:00');d.setMonth(d.getMonth()+Number(el.dataset.delta));
+  state.progress.activityMonth=dayKey(d).slice(0,7);state.progress.activityDay='';render();
+  app.querySelector('[data-act="activity-month"][data-delta="'+el.dataset.delta+'"]')?.focus();
+ },
+ 'progress-demo':()=>{
+  state.progress.demo=!state.progress.demo;state.progress.activityMonth='';state.progress.activityDay='';
+  render();app.querySelector('[data-act="progress-demo"]')?.focus();
+ },
+ 'session-detail':el=>{state.detail=el.dataset.id;go('detail');},
+ 'session-export':el=>{ const s=findSession(el.dataset.id);download('meu-treino-sessao-'+sessionDay(s)+'.json',JSON.stringify(s,null,2),'application/json');},
+ 'record-export':el=>{const r=findRecord(el.dataset.id);download('meu-treino-atividade-'+r.day+'.json',JSON.stringify(r,null,2),'application/json');},
+ resume:el=>resumeAction(el.dataset.id),
+ 'start-step':()=>{if(!askPreviousLoad())return beginStep();},
+ 'load-return':()=>{closeModal();loadGate=null;if(app.querySelector('.resting'))showRestRecord(true);app.querySelector('.quick-result input[name="load"]')?.focus();},
+ 'load-skip':()=>{checkLoadGate();loadGate.confirmed=true;modal('Iniciar sem registrar?','<p>A carga desta série ficará em branco e não será usada nas comparações de carga.</p><div class="gate-actions">'+btn('Registrar carga','load-return','primary')+btn('Confirmar e iniciar sem carga','load-skip-confirm','secondary')+'</div>');},
+ 'load-skip-confirm':async()=>{checkLoadGate();if(!loadGate.confirmed)return;closeModal();loadGate=null;await beginStep();},
+ 'complete-step':()=>mutate((s,now)=>{
+  if(s.kind==='run'&&s.state==='active') {
+   if(updateTime(s,now))return;
+   completeStep(s,now);if(currentStep(s))startStep(s,now);return;
+  }
+  updateTime(s,now);if(!completeStep(s,now))throw Error('Confirme a conclusão de ambos os lados.');
+ },{scroll:true}),
+ side:el=>mutate(s=>{s.draft[el.dataset.side+'Done']=!s.draft[el.dataset.side+'Done'];}),
+ pause:()=>mutate(pauseSession),continue:()=>mutate(resumeSession),undo:()=>mutate((s,now)=>{if(!undoSet(s,now))throw Error('Desfaça a conclusão antes de iniciar a próxima série.');}),
+ 'rest-reveal':()=>showRestRecord(true),
+ 'rest-focus':()=>showRestRecord(false),
+ 'rest-adjust':el=>mutate(s=>{if(s.state==='rest'){s.restSkipped=false;s.restPlanned=Math.min(900,Math.max(0,s.restPlanned+Number(el.dataset.delta)));if(restInfo(s).left>0)s.alerted=false;}}),
+ 'rest-skip':()=>mutate(s=>{if(s.state==='rest')s.restSkipped=true;}),
+ 'session-edit':()=>modal('Editar sessão',sessionEditForm(session,libraryNow())),
+ extra:()=>mutate(s=>{const st=currentStep(s);if(!st||!['strength','legacy'].includes(s.kind))throw Error('Adicione etapas pelo editor.');s.steps.splice(s.index+1,0,{...st,uid:crypto.randomUUID(),set:1+Math.max(...s.steps.filter(t=>t.exercise.id===st.exercise.id).map(t=>t.set)),kind:'extra',between:false});}),
+ suspend:()=>mutate((s,now)=>{if(!completeStep(s,now,true))throw Error('Retome a sessão para suspender a etapa.');}),
+ 'skip-exercise':()=>{
+  if(!confirm('Suspender todas as séries restantes deste exercício nesta sessão?'))return;
+  return mutate((s,now)=>{
+   const id=currentStep(s).exercise.id;
+   const remaining=s.steps.slice(s.index),skipped=remaining.filter(st=>st.exercise.id===id);
+   s.steps.splice(s.index,remaining.length,...skipped,...remaining.filter(st=>st.exercise.id!==id));
+   for(let i=0;i<skipped.length;i++)if(!completeStep(s,now,true))throw Error('Retome a sessão antes de suspender o exercício.');
+  });
+ },
+ end:()=>{if(confirm('Encerrar e guardar o que já foi realizado?'))return mutate(endSession,{scroll:true});},
+ workload:el=>{const f=el.form;if(!f.reportValidity())return;return mutate(s=>{s.workLoads[el.dataset.id]=getNum(new FormData(f),'load');});},
+ 'step-input':el=>{const input=el.form.elements[el.dataset.name];input.value=String(Math.round(Math.min(+input.max,Math.max(+input.min,(Number(input.value)||0)+Number(el.dataset.by)))*100)/100);input.dispatchEvent(new Event('input',{bubbles:true}));},
+ 'discard-edit':()=>{if(confirm('Descartar os valores ainda não gravados?')){pendingSaveError=null;render();}},
+ 'copy-series':el=>{for(const k of ['reps','right','left','load','convention'])if(el.form.elements[k]&&el.dataset[k]!==undefined)el.form.elements[k].value=el.dataset[k];queueInline(el.form);},
+ 'edit-result':el=>{const s=findSession(el.dataset.id),index=Number(el.dataset.index),r=s.results[index];modal('Editar '+r.name,'<form data-form="edit-result" data-id="'+esc(s.id)+'" data-index="'+index+'">'+resultInputs(r,s.steps[index],data,{historical:true})+submit('Salvar correção')+'</form>');},
+ 'new-record':el=>modal('Registrar atividade','<div class="actions">'+Object.entries(activityTypes).map(([kind,label])=>btn(kind==='run'?'Corrida já realizada':label,'record','secondary',{kind,day:el.dataset.day||dayKey()})).join('')+'</div>'),
+ record:el=>recordDialog(el.dataset.kind,{day:el.dataset.day}),
+ 'record-detail':el=>detailsRecord(findRecord(el.dataset.id)),
+ 'record-edit':el=>{const r=findRecord(el.dataset.id);recordDialog(r.kind,r);},
+ 'day-activity':el=>{const {kind,day,id}=el.dataset,r=findRecord(id);modal(activityNames[kind],'<div class="actions">'+(kind==='mobility'?btn('Executar mobilidade','mobility','primary'):'')
+   +(kind==='run'?btn('Programa de corrida','running','primary'):'')+(r?btn('Ver registro','record-detail','secondary',{id}):'')+'</div>'+recordForm(kind,r||{day}));},
+ mobility:()=>modal('Mobilidade e flexibilidade','<p>12–15 minutos planejados. Confirme manualmente cada lado ou etapa.</p><ol>'+mobilitySteps(libraryNow(),data.prefs).filter((s,i,a)=>a.findIndex(x=>x.exercise.id===s.exercise.id)===i).map(s=>'<li>'+esc(s.exercise.name)+' · 2 × '+(s.seconds?s.seconds+' s'+(s.side?' por lado':''):s.min+' reps')+'</li>').join('')+'</ol>'+btn('Criar sessão de mobilidade','start-mobility','primary',{},'play')),
+ 'start-mobility':()=>newSession(createSession('mobility','Mobilidade e flexibilidade',mobilitySteps(libraryNow(),data.prefs))),
+ running:()=>go('running'),
+ 'start-run':()=>{if(!data.prefs.runUnlocked)throw Error('Corrida ainda desabilitada.');return newSession(createSession('run','Corrida · etapa '+data.prefs.runStage,runSteps(data.prefs.runStage,data.prefs,data.prefs.longRun),{stage:data.prefs.runStage}));},
+ 'run-details':el=>{const s=findSession(el.dataset.id),x=s.activity||{};modal('Detalhes da corrida','<form data-form="run-details" data-id="'+esc(s.id)+'">'+num('Distância (km)','distance',x.distance,1000,.01)+num('Esforço (1–10)','effort',x.effort,10,1,1)+area('Desconfortos','discomfort',x.discomfort)+area('Observações','note',s.note)+submit('Salvar detalhes')+'</form>');},
+ reviews:()=>go('reviews'),
+ review:el=>modal('Registrar revisão','<form data-form="review" data-key="'+esc(el.dataset.key)+'">'+field('Data','day',dayKey(),'type="date" required')+area('Observações','note')+submit('Concluir revisão')+'</form>'+btn('Gerar relatório','report','secondary',{to:el.dataset.day})),
+ photos:()=>go('photos'),
+ 'photo-download':el=>{const p=data.photos.find(r=>r.id===el.dataset.id),a=document.createElement('a');a.href=p.image;a.download='meu-treino-'+p.day+'-'+p.angle+'.jpg';a.click();},
+ 'remove-avatar':async()=>{const p={...data.profile};delete p.avatar;await put('local',p,'profile');data.profile=p;render();},
+ delete:async el=>{
+  const {store,id}=el.dataset,source=data[store]?.find(r=>r.id===id);
+  if(!source||!confirm('Excluir este registro? Você pode desfazer nesta tela.'))return;
+  await remove(store,id);trash={store,source};if(session?.id===id)session=null;
+  await refresh();go(store==='photos'?'photos':'history');say('Registro excluído.');
+ },
+ 'restore-delete':async()=>{if(!trash)return;const {store,source}=trash;if(store==='sessions')await commit(source,true);else await put(store,source);trash=null;await refresh();render();say('Registro restaurado.');},
+ report:el=>{const to=el.dataset.to||dayKey(),from=data.profile.cycleStart&&data.profile.cycleStart<=to?data.profile.cycleStart:plusDays(to,-29);
+  modal('Relatório de avaliação','<form data-form="report"><div class="field-grid">'+field('De','from',from,'type="date" required')+field('Até','to',to,'type="date" required')+'</div>'+submit('Gerar relatório')+'</form><div id="report-output"></div>');},
+ 'report-copy':async()=>{const output=document.querySelector('#report-text');try{await navigator.clipboard.writeText(output.value);say('Relatório copiado.');}catch{output.select();say('Texto selecionado para copiar.');}},
+ 'report-download':()=>download('meu-treino-avaliacao-'+dayKey()+'.md',document.querySelector('#report-text').value,'text/markdown;charset=utf-8'),
+ csv:el=>csv(el.dataset.kind),
+ 'test-alert':el=>{
+  const f=el.form;const original=data.prefs;data.prefs={...original,sound:f.elements.sound.checked,vibration:f.elements.vibration.checked,vibrationMode:f.elements.vibrationMode.value};
+  armSound();signal();data.prefs=original;say('Teste enviado ao dispositivo.');
+ },
+ persistent:async()=>{const approved=await navigator.storage?.persist?.();say(approved?'O navegador concedeu armazenamento persistente.':'Armazenamento persistente indisponível ou não concedido.');},
+ install:async()=>{if(!installPrompt)return;await installPrompt.prompt();installPrompt=null;render();},
+ update:()=>{
+  if(currentOpen())throw Error('Conclua a sessão em andamento antes de atualizar.');
+  if(!registration?.waiting)throw Error('Nenhuma atualização aguardando.');
+  registration.waiting.postMessage('SKIP_WAITING');
+ },
+ chart:el=>{
+  const wrap=el.closest('.chart-wrap');
+  wrap.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed','false');
+  el.setAttribute('aria-pressed','true');wrap.querySelector('.chart-value').textContent=el.dataset.value;
+ }
+};
+const forms={
+ async 'load-before-start'(form,f){
+  checkLoadGate();const load=getNum(f,'load');if(load===null)throw Error('Informe a carga ou escolha continuar sem carga.');
+  const index=loadGate.index;
+  await mutate((s,now)=>{editResult(s.results[index],{load});startStep(s,now);},{scroll:true});
+  loadGate=null;closeModal();
+ },
+ async prepare(form,f){
+  const plan=structuredClone(temporaryPlan||data.plans[form.dataset.id]);
+  for(const [i,row] of plan.rows.entries()){
+   const alt=str(f,'alt'+i);
+   if(row.alternatives?.includes(alt))row.id=alt;
+  }
+  const options={phase:data.profile.phase,warm:f.has('warm'),third:f.has('third'),superset:f.has('superset')};
+  await newSession(createSession('strength','Treino '+plan.id+' · '+plan.name,workoutSteps(plan,libraryNow(),data.prefs,options),{id:plan.id,plan,options}));
+  temporaryPlan=null;
+ },
+ async 'plan-edit'(form){
+  const plan=collectPlan(form);
+  if(!confirm('Salvar esta versão na ficha permanente?'))return;
+  const previous=data.plans[plan.id];plan.revision=previous.revision+1;
+  const plans={...data.plans,[plan.id]:plan};
+  await savePlan(plans,plan,previous);data.plans=plans;closeModal();render();say('Nova versão da ficha salva.');
+ },
+ async 'exercise-library'(form,f){
+  const name=str(f,'name'),muscle=str(f,'muscle');
+  if(!name||!muscle)throw Error('Informe o exercício e o grupo muscular.');
+  if(Object.values(libraryNow()).some(e=>e.name.toLocaleLowerCase('pt-BR')===name.toLocaleLowerCase('pt-BR')))throw Error('Já existe um exercício com esse nome.');
+  const id=crypto.randomUUID(),exercise={...makeExercise(id,name,muscle,str(f,'convention'),str(f,'cue')),unilateral:f.has('unilateral')};
+  const custom={...data.custom,[id]:exercise};await put('local',custom,'library');data.custom=custom;actions.library();say('Exercício salvo.');
+ },
+ async 'session-edit'(form,f){
+  await mutate((s,now)=>{
+   const start=Number(form.dataset.start),before=s.steps.slice(0,start),lib=libraryNow();
+   const rows=[...form.querySelectorAll('[data-session-row]')].map(el=>{
+    const old=s.steps.find(st=>st.uid===el.dataset.uid);
+    const v=Object.fromEntries([...el.querySelectorAll('[name]')].map(n=>[n.name,n.value]));
+    const min=v.min===''?undefined:Number(v.min),max=v.max===''?undefined:Number(v.max);
+    if(min!=null&&max!=null&&max<min)throw Error('A repetição máxima deve ser maior ou igual à mínima.');
+    const changed=v.exercise&&v.exercise!==old.exercise.id;
+    return {...old,exercise:changed?structuredClone(lib[v.exercise]):old.exercise,rest:Number(v.rest),min,max,
+      ...(changed?{side:undefined,between:false,pair:undefined}: {})};
+   });
+   const count=getNum(f,'addCount'),e=lib[str(f,'addExercise')];
+   const kind=f.get('addType')==='warmup'?'warmup':'extra';
+   if(count&&e)for(let i=0;i<count;i++)rows.push({uid:crypto.randomUUID(),exercise:e,kind,set:1+Math.max(0,...[...before,...rows].filter(t=>t.exercise.id===e.id).map(t=>t.set)),rest:getNum(f,'addRest')||0});
+   if(!before.length&&!rows.length)throw Error('A sessão precisa de pelo menos uma etapa.');
+   s.steps=[...before,...rows];
+   for(let i=start;i<s.steps.length;i++){const st=s.steps[i];if(st.between&&s.steps[i+1]?.pair!==st.pair)st.between=false;}
+   if(!currentStep(s))endSession(s,now);
+  });
+  closeModal();
+ },
+ async 'edit-result'(form){
+  const s=structuredClone(findSession(form.dataset.id)),index=Number(form.dataset.index);
+  const values=resultValues(form);
+  editResult(s.results[index],values);
+  if(legacy(s)&&'duration'in values)s.results[index].durationSeconds=values.duration;
+  await commit(s);closeModal();render();say('Registro corrigido.');
+ },
+ async 'session-note'(form,f){
+  const s=structuredClone(findSession(form.dataset.id));s.note=str(f,'note');
+  await commit(s);say('Observações salvas.');
+ },
+ async profile(form,f){
+  const name=str(f,'name');if(!name)throw Error('Informe um nome.');
+  const p={...data.profile,name,age:getNum(f,'age'),height:getNum(f,'height'),goals:str(f,'goals'),estimatedLow:getNum(f,'estimatedLow'),estimatedHigh:getNum(f,'estimatedHigh')};
+  if(p.estimatedLow!=null&&p.estimatedHigh!=null&&p.estimatedHigh<p.estimatedLow)throw Error('Confira a faixa de peso estimada.');
+  if(f.get('avatar')?.size)p.avatar=await compress(f.get('avatar'),384);
+  await put('local',p,'profile');data.profile=p;render();say('Perfil salvo.');
+ },
+ async onboarding(form,f){
+  const name=str(f,'name');if(!name)throw Error('Informe um nome.');
+  const profile={...data.profile,name,configured:true};
+  await put('local',profile,'profile');data.profile=profile;closeModal();render();
+ },
+ async cycle(form,f){
+  const cycleStart=str(f,'cycleStart'),phase=str(f,'phase');
+  if(cycleStart&&!validDay(cycleStart))throw Error('Data inválida.');
+  if(!Object.hasOwn(phases,phase))throw Error('Fase inválida.');
+  const p={...data.profile,cycleStart,phase};await put('local',p,'profile');data.profile=p;render();say('Ciclo salvo.');
+ },
+ async prefs(form,f){
+  const p={...data.prefs};
+  for(const k of ['theme','reference','defaultConvention','vibrationMode','units','start','deadline'])if(f.get(k))p[k]=str(f,k);
+  for(const k of ['stepKg','rangeLong','rangeShort'])p[k]=getNum(f,k)??p[k];
+  p.warmPercents=p.warmPercents.map((x,i)=>getNum(f,'warm'+i)??x);
+  for(const k of ['sound','vibration','wakeLock'])p[k]=f.has(k);
+  await put('settings',p,'preferences');data.prefs=p;armSound();render();say('Preferências salvas.');
+ },
+ async cardio(form,f){
+  const p={...data.prefs,pedalUnlocked:f.has('pedalUnlocked'),runUnlocked:f.has('runUnlocked'),saturday:str(f,'saturday'),walkIn:getNum(f,'walkIn')??0,walkOut:getNum(f,'walkOut')??0};
+  await put('settings',p,'preferences');data.prefs=p;render();say('Preferências de cardio salvas.');
+ },
+ async 'run-stage'(form,f){
+  const stage=Number(f.get('stage'));if(stage<1||stage>8||!Number.isInteger(stage))throw Error('Etapa inválida.');
+  const p={...data.prefs,runStage:stage,longRun:stage===8&&f.has('longRun')};await put('settings',p,'preferences');data.prefs=p;render();say('Etapa confirmada.');
+ },
+ async 'run-details'(form,f){
+  const s=structuredClone(findSession(form.dataset.id));
+  s.activity={distance:getNum(f,'distance'),effort:getNum(f,'effort'),discomfort:str(f,'discomfort')};
+  s.note=str(f,'note');await commit(s);closeModal();render();say('Corrida registrada.');
+ },
+ async record(form,f){
+  const {kind,id}=form.dataset,existing=id&&findRecord(id),day=str(f,'day'),status=str(f,'status')||'done';
+  if(!validDay(day)||!Object.hasOwn(activityNames,kind)||!Object.hasOwn(statusNames,status))throw Error('Confira a atividade e a data.');
+  const r={id:id||crypto.randomUUID(),day,kind,status,createdAt:existing?.createdAt||Date.now(),note:str(f,'note')};
+  const nums=['weight',...Object.keys(measurements),'sleep','quality','energy','fatigue','stress','water','creatine','painIntensity','duration','distance','rolls','fightTime'];
+  for(const k of nums)if(f.has(k))r[k]=getNum(f,k);
+  for(const k of ['painRegion','painActivity','trip','leg','techniques','difficulties','discomfort'])if(f.has(k))r[k]=str(f,k);
+  if(kind==='recovery')r.effort=f.has('effort')||['strength','bike','run','bjj','mobility','recreation'].includes(r.painActivity);
+  else if(f.has('effort'))r.effort=getNum(f,'effort');
+  if(kind==='measurement'&&[r.weight,...Object.keys(measurements).map(k=>r[k])].every(x=>x==null))throw Error('Informe uma pesagem ou ao menos uma medida.');
+  if(status==='suspended'&&!r.note&&!r.discomfort)throw Error('Informe o motivo da suspensão.');
+  if(kind==='bike'&&['done','partial'].includes(status)&&data.records.some(x=>x.id!==r.id&&x.kind==='bike'&&x.day===day&&x.trip===r.trip&&['done','partial'].includes(x.status)&&(x.leg===r.leg||x.leg==='full'||r.leg==='full'))){
+   throw Error('Já existe um registro desse deslocamento no dia. Corrija o registro anterior ou use outro tipo de deslocamento.');
+  }
+  await put('records',r);await refresh();render();
+  if(r.painRegion==='chest'&&r.effort)detailsRecord(r);else closeModal();
+  say('Atividade salva.');
+ },
+ async review(form,f){
+  const day=str(f,'day');if(!validDay(day))throw Error('Data inválida.');
+  const reviewKey=form.dataset.key;
+  await put('records',{id:reviewKey,kind:'review',status:'done',day,reviewKey,note:str(f,'note'),createdAt:Date.now()});
+  await refresh();closeModal();render();say('Revisão registrada.');
+ },
+ async photo(form,f){
+  const day=str(f,'day'),angle=str(f,'angle');
+  if(!validDay(day)||!['front','side','back'].includes(angle))throw Error('Data ou posição inválida.');
+  const previous=data.photos.find(p=>p.day===day&&p.angle===angle);
+  if(previous&&!confirm('Substituir a fotografia desta data e posição?'))return;
+  const image=await compress(f.get('photo'));
+  await put('photos',{id:previous?.id||crypto.randomUUID(),day,angle,image,note:str(f,'note'),weight:getNum(f,'weight')});
+  state.photoB=day;await refresh();render();say('Fotografia salva no dispositivo.');
+ },
+ 'compare-photo'(form,f){state.photoA=str(f,'a');state.photoB=str(f,'b');render();},
+ 'history-filter'(form,f){
+  const from=str(f,'from'),to=str(f,'to');if(from&&to&&to<from)throw Error('Confira o período.');
+  state.history={...state.history,kind:str(f,'kind'),from,to,day:''};render();
+ },
+ 'progress-filter'(form,f){
+  const from=str(f,'from'),to=str(f,'to');if(from&&to&&to<from)throw Error('Confira o período.');
+  state.progress={...state.progress,period:str(f,'period'),from,to};render();
+ },
+ 'progress-exercise'(form,f){
+  const exercise=str(f,'exercise'),changed=exercise!==form.dataset.exercise;
+  state.progress={...state.progress,exercise,convention:changed?undefined:str(f,'convention'),load:changed?'':str(f,'load')};render();
+ },
+ 'body-chart'(form,f){state.progress={...state.progress,body:str(f,'body'),compareA:str(f,'compareA'),compareB:str(f,'compareB')};render();},
+ report(form,f){
+  const from=str(f,'from'),to=str(f,'to');
+  if(!validDay(from)||!validDay(to)||to<from||dayDiff(to,from)>3699)throw Error('Escolha um período válido de até 10 anos.');
+  const out=document.querySelector('#report-output');
+  out.innerHTML='<label>Relatório<textarea id="report-text" rows="12" readonly></textarea></label><div class="actions">'+btn('Copiar relatório','report-copy','primary')+btn('Baixar Markdown','report-download','secondary')+'</div>';
+  out.querySelector('textarea').value=makeReport(data,{from,to});
+ },
+ async backup(form,f){
+  const exportedAt=Date.now(),include=f.has('includePhotos'),profile=structuredClone(data.profile);
+  if(!include)delete profile.avatar;
+  const b={format:'meu-treino',schema:2,exportedAt,settings:data.prefs,profile,plans:data.plans,library:data.custom,sessions:data.sessions,records:data.records,photos:include?data.photos:[],versions:data.versions};
+  download('meu-treino-backup-'+dayKey()+'.json',JSON.stringify(b,null,2),'application/json');
+  await put('local',exportedAt,'lastExport');data.lastExport=exportedAt;render();
+ },
+ async import(form,f){
+  const file=f.get('backup');if(!file?.size||file.size>70e6)throw Error('Selecione um backup JSON de até 70 MB.');
+  let b;try{b=JSON.parse(await file.text());}catch{throw Error('O arquivo não contém JSON válido.');}
+  backupCandidate=validateBackup(b);
+  modal('Conferir backup','<p>Esquema '+b.schema+' · '+(b.sessions?.length||0)+' sessões · '+(b.records?.length||0)+' registros · '+(b.photos?.length||0)+' fotografias.</p><p>IDs já existentes são preservados na mesclagem. Exporte uma cópia antes de substituir os dados.</p><form data-form="restore">'
+    +select('Modo','mode',{merge:'Mesclar novos registros',replace:'Substituir os dados locais'},'merge')+submit('Aplicar importação')+'</form>');
+ },
+ async restore(form,f){
+  const replace=f.get('mode')==='replace';
+  if(replace&&!confirm('Substituir sessões, registros, fichas, fotos e preferências pelos dados do backup?'))return;
+  if(currentOpen())throw Error('Encerre a sessão em andamento antes de importar.');
+  await restore(backupCandidate,replace);
+  backupCandidate=null;session=null;await refresh();go('profile');say('Backup importado.');
+ }
+};
+let restPointer;
+document.addEventListener('pointerdown',event=>{
+ restActivity();
+ restPointer=event.target.closest('.rest-stage')&&!event.target.closest('.rest-controls')?{x:event.clientX,y:event.clientY}:null;
+},{passive:true});
+document.addEventListener('pointerup',event=>{
+ if(restPointer&&event.clientY-restPointer.y>55&&Math.abs(event.clientX-restPointer.x)<80)showRestRecord(true);
+ restPointer=null;
+},{passive:true});
+for(const type of ['keydown','input','wheel','touchmove'])document.addEventListener(type,restActivity,{passive:true});
+document.addEventListener('click',async event=>{
+ if(event.target.closest('.resting')&&!event.target.closest('button,input,textarea,select,summary,a,.rest-record,.workout-top')){
+  showRestRecord(true);return;
+ }
+ restActivity();
+ const menu=app.querySelector('.workout-menu[open]');
+ if(menu&&!menu.contains(event.target))menu.open=false;
+ const el=event.target.closest('[data-act]');if(!el)return;
+ event.preventDefault();
+ if(busy||!actions[el.dataset.act])return;
+ busy=true;
+ try{armSound();if(el.dataset.act!=='discard-edit')await flushEdit();await actions[el.dataset.act](el);}
+ catch(error){say(error.message||'Não foi possível concluir a ação.');}
+ finally{busy=false;}
+});
+document.addEventListener('submit',async event=>{
+ const form=event.target.closest('[data-form]');if(!form)return;
+ event.preventDefault();
+ if(busy||!forms[form.dataset.form])return;
+ busy=true;
+ try{await flushEdit();await forms[form.dataset.form](form,new FormData(form));}
+ catch(error){say(error.message||'Não foi possível salvar.');}
+ finally{busy=false;}
+});
+document.addEventListener('input',event=>{
+ const form=event.target.closest('form');
+ if(form?.dataset.form==='inline-result')queueInline(form);
+ if(form?.dataset.form==='record')updateChest(form);
+});
+document.addEventListener('change',event=>{
+ const select=event.target.closest('form[data-form="progress-exercise"] select[name="exercise"]');
+ if(select)select.form.requestSubmit();
+});
+document.addEventListener('keydown',event=>{
+ if(event.key==='Escape'&&!dialog.open){
+  const menu=app.querySelector('.workout-menu[open]');
+  if(menu){menu.open=false;menu.querySelector('summary').focus();return;}
+ }
+ const target=event.target.closest('svg [data-act="chart"]');
+ if(target&&['Enter',' '].includes(event.key)){event.preventDefault();actions.chart(target);}
+});
+document.addEventListener('visibilitychange',()=>{keepScreen();if(document.hidden)flushEdit().catch(()=>{});else tick();});
+window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;if(state.page==='profile')render();});
+window.addEventListener('appinstalled',()=>{installPrompt=null;if(state.page==='profile')render();});
+async function setupWorker(){
+ if(!navigator.serviceWorker)return;
+ let wasControlled=!!navigator.serviceWorker.controller;
+ navigator.serviceWorker.addEventListener('controllerchange',()=>{
+  if(!wasControlled){wasControlled=true;return;}
+  if(!currentOpen())location.reload();
+ });
+ try{
+  registration=await navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'});
+  registration.addEventListener('updatefound',()=>{
+   const working=registration.installing;
+   working?.addEventListener('statechange',()=>{if(working.state==='installed'&&registration.waiting&&data&&!currentOpen())render();});
+  });
+  if(registration.waiting&&!currentOpen())render();
+ }catch{say('O cache offline não pôde ser preparado.');}
+}
+try {
+ await openDB();await refresh();
+ const active=currentOpen();
+ if(active)await resumeAction(active.id);else{
+  render();await intro();
+  if(!data.profile.name&&!sessionStorage.getItem('mt-onboarding')) {
+   sessionStorage.setItem('mt-onboarding','1');
+   modal('Meu Treino','<p>Como você quer ser chamado?</p><form data-form="onboarding">'+field('Nome','name','Mateus Ciotti','maxlength="80" required')+submit('Salvar e continuar')+'</form>'+btn('Agora não','close','quiet'));
+  }
+ }
+ setInterval(tick,250);
+ setupWorker();
+}catch(error){app.innerHTML='<main><h1>Não foi possível abrir os dados</h1><p>'+esc(error.message)+'</p><p>Verifique se o navegador permite armazenamento neste endereço e recarregue.</p></main>';}
